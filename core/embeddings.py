@@ -40,12 +40,23 @@ class CodeEmbeddingProcessor:
 
     def create_code_chunks(self, file_content: str, file_path: str, language: str) -> List[Document]:
         """Split a file on language boundaries (classes, functions, ...) into Documents"""
-        chunks = self._splitter(language).split_text(file_content)
-        return [
-            Document(
+        docs, pos = [], 0
+        for i, chunk in enumerate(self._splitter(language).split_text(file_content)):
+            # Chunks come in order and overlap the previous one by at most chunk_overlap chars
+            found = file_content.find(chunk, max(0, pos - self.chunk_overlap))
+            if found == -1:
+                found = file_content.find(chunk)
+            start_line = file_content.count("\n", 0, found) + 1 if found != -1 else None
+            if found != -1:
+                pos = found + len(chunk)
+            if len(chunk.strip()) <= 50:  # skip trivial fragments
+                continue
+            docs.append(Document(
                 page_content=chunk,
-                metadata={"file_path": file_path, "language": language, "chunk_id": i},
-            )
-            for i, chunk in enumerate(chunks)
-            if len(chunk.strip()) > 50  # skip trivial fragments
-        ]
+                metadata={
+                    "file_path": file_path, "language": language, "chunk_id": i,
+                    "start_line": start_line,
+                    "end_line": start_line + chunk.count("\n") if start_line else None,
+                },
+            ))
+        return docs

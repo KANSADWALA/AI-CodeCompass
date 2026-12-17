@@ -58,7 +58,16 @@ def render_result(data):
     if data.get("sources"):
         with st.expander("📚 Sources used"):
             for src in data["sources"]:
-                st.write(f"• `{src.get('file_path')}` (chunk {src.get('chunk_id')})")
+                lines = f":{src['start_line']}" if src.get("start_line") else ""
+                lines += f"-{src['end_line']}" if src.get("end_line") and src.get("end_line") != src.get("start_line") else ""
+                st.write(f"• `{src.get('file_path')}{lines}`")
+
+    if data.get("steps"):
+        with st.expander(f"🤖 Agent steps ({len(data['steps'])} tool calls)"):
+            for i, step in enumerate(data["steps"], 1):
+                args = ", ".join(f"{k}={v!r}" for k, v in step.get("args", {}).items())
+                st.markdown(f"**{i}. `{step['tool']}({args})`**")
+                st.code(step.get("result_preview", ""), language="text")
 
     statistics = data.get("statistics") or {}
     skipped = data.get("metadata", {}).get("skipped_large_files", [])

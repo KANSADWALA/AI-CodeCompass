@@ -30,6 +30,8 @@ ALLOW_LOCAL_REPO_PATH = os.getenv("ALLOW_LOCAL_REPO_PATH", "false").lower() == "
 
 agents: Dict[str, Any] = {}
 workflow: Optional[CodeCompassWorkflow] = None
+# ponytail: last analyzed repo, shared by all clients; follow-up /question calls use it. Per-session store if multi-user.
+last_repo: Dict[str, Any] = {}
 
 
 @asynccontextmanager
@@ -77,6 +79,7 @@ class AnalyzeResponse(BaseModel):
     task_type: str
     result: str
     sources: List[Dict[str, Any]] = []
+    steps: List[Dict[str, Any]] = []  # qa: the agent's tool calls, in order
     metadata: Dict[str, Any] = {}
     statistics: Optional[Dict[str, Any]] = None
     processing_time: float
@@ -93,6 +96,8 @@ class QuestionRequest(BaseModel):
 class QuestionResponse(BaseModel):
     answer: str
     sources: List[Dict[str, Any]] = []
+    steps: List[Dict[str, Any]] = []
+    mode: str = "agent"
 
 
 class HealthResponse(BaseModel):
@@ -127,12 +132,14 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             "docs": result.documentation,
             "refactor": result.refactor_suggestions,
         }[request.task_type] or "No result generated."
+        last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code)
 
         return AnalyzeResponse(
             success=True,
             task_type=request.task_type,
             result=output,
             sources=result.qa_sources,
+            steps=result.qa_steps,
             metadata={
                 "messages": result.messages,
                 "skipped_large_files": result.skipped_large_files,
@@ -208,12 +215,18 @@ def analyze_zip(
 
 @app.post("/question", response_model=QuestionResponse)
 def ask_question(request: QuestionRequest):
-    """Ask a question about the repository indexed by the last qa analysis"""
-    store = agents.get("vector_store")
-    if store is None or not store.has_embeddings():
-        raise HTTPException(status_code=400, detail="No repository indexed yet; run a 'qa' analysis first")
-    result = agents["qa"].answer_question(request.question, store, extra_context=request.context)
-    return QuestionResponse(answer=result["answer"], sources=result["sources"])
+    """Ask a follow-up question about the repository from the most recent analysis"""
+    if workflow is None:
+        raise HTTPException(status_code=503, detail="Workflow not initialized")
+    if not last_repo.get("code_files"):
+        raise HTTPException(status_code=400, detail="No repository analyzed yet; run /analyze first")
+    repo = workflow.repo_index(CodeCompassState(**last_repo))
+    try:
+        result = agents["qa"].answer_question(request.question, repo, extra_context=request.context)
+    except Exception as e:  # usually Ollama unreachable or the model missing
+        logger.exception("Question answering failed")
+        raise HTTPException(status_code=502, detail=f"Question answering failed: {e}")
+    return QuestionResponse(**result)
 
 
 @app.post("/parse-files")

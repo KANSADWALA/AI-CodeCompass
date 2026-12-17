@@ -115,13 +115,29 @@ class FakeLLM:
         return "fake answer"
 
 
+class FakeChat:
+    """Tool-calling chat stand-in: looks up a symbol once, then answers."""
+
+    def bind_tools(self, tools):
+        return self
+
+    def invoke(self, messages):
+        from langchain_core.messages import AIMessage, ToolMessage
+        if not any(isinstance(m, ToolMessage) for m in messages):
+            return AIMessage(content="", tool_calls=[{"name": "get_symbol", "args": {"name": "top"},
+                                                      "id": "c1", "type": "tool_call"}])
+        return AIMessage(content="top returns 1 (`m.py:4`)")
+
+
 @pytest.fixture
 def client():
-    from api.main import app, agents
+    from api.main import app, agents, last_repo
     with TestClient(app) as c:
+        last_repo.clear()
         fake = FakeLLM()
         for name in ("summary", "doc_generator", "refactor", "qa"):
             agents[name].llm = fake
+        agents["qa"].chat = FakeChat()
         c.fake = fake
         yield c
 
@@ -153,5 +169,16 @@ def test_repo_path_disabled_by_default(client):
     assert not body["success"] and "ALLOW_LOCAL_REPO_PATH" in body["result"]
 
 
-def test_question_requires_index(client):
+def test_question_requires_analysis(client):
     assert client.post("/question", json={"question": "what?"}).status_code == 400
+
+
+def test_qa_agent_through_api(client):
+    body = client.post("/analyze", json={"task_type": "qa", "user_query": "what does top do?",
+                                         "code_files": {"m.py": PY_SRC}}).json()
+    assert body["success"] and body["result"].startswith("top returns 1")
+    assert body["steps"][0]["tool"] == "get_symbol"
+    assert body["sources"] == [{"file_path": "m.py", "start_line": 4, "end_line": 6}]
+    # follow-up question reuses the analyzed repo
+    follow = client.post("/question", json={"question": "and again?"}).json()
+    assert follow["mode"] == "agent" and follow["steps"][0]["tool"] == "get_symbol"

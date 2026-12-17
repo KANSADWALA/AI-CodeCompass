@@ -4,6 +4,8 @@ from typing import Any, Dict, List, Literal, Optional
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 
+from core.repo_tools import RepoIndex
+
 logger = logging.getLogger(__name__)
 
 TaskType = Literal["summary", "qa", "docs", "refactor"]
@@ -31,6 +33,7 @@ class CodeCompassState(BaseModel):
     documentation: Optional[str] = None
     qa_response: Optional[str] = None
     qa_sources: List[Dict[str, Any]] = []
+    qa_steps: List[Dict[str, Any]] = []
     refactor_suggestions: Optional[str] = None
     messages: List[str] = []
 
@@ -113,12 +116,16 @@ class CodeCompassWorkflow:
     def _answer_question_node(self, state: CodeCompassState) -> dict:
         if not state.user_query:
             return {"qa_response": "Please enter a question.", "messages": state.messages}
-        store = self.agents["vector_store"]
-        chunks = store.ensure_index(state.code_files, self.agents["embedding_processor"],
-                                    self.agents["parser"].detect_language)
-        result = self.agents["qa"].answer_question(state.user_query, store)
-        return {"qa_response": result["answer"], "qa_sources": result["sources"],
-                "messages": state.messages + [f"Question answered from {chunks} indexed chunks"]}
+        result = self.agents["qa"].answer_question(state.user_query, self.repo_index(state))
+        tools_used = sorted({step["tool"] for step in result["steps"]})
+        return {"qa_response": result["answer"], "qa_sources": result["sources"], "qa_steps": result["steps"],
+                "messages": state.messages + [f"Question answered ({result['mode']}, {len(result['steps'])} tool "
+                                              f"calls{': ' + ', '.join(tools_used) if tools_used else ''})"]}
+
+    def repo_index(self, state: CodeCompassState) -> RepoIndex:
+        return RepoIndex(state.code_files, state.parsed_code, vector_store=self.agents["vector_store"],
+                         chunker=self.agents["embedding_processor"],
+                         detect_language=self.agents["parser"].detect_language)
 
     def _generate_docs_node(self, state: CodeCompassState) -> dict:
         docs = self.agents["doc_generator"].generate_documentation(state.code_files, state.parsed_code)

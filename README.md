@@ -137,10 +137,29 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | `OLLAMA_MODEL` | `llama3.1` | Model used by every agent |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
 | `OLLAMA_NUM_PREDICT` | `2048` | Max tokens per LLM answer |
+| `OLLAMA_AGENT_MODEL` | `OLLAMA_MODEL` | Model for the Q&A agent (must support tool calling) |
+| `OLLAMA_NUM_CTX` | `8192` | Context window for the Q&A agent |
+| `AGENT_MAX_STEPS` | `8` | Max tool-calling rounds per question |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
 | `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
 | `MAX_UPLOAD_MB` | `200` | Max repo archive / zip size |
 | `ALLOW_LOCAL_REPO_PATH` | `false` | Let the API read local folders via `repo_path` |
+
+## 🤖 How the Q&A agent works
+
+Q&A is a tool-calling agent built with LangGraph, not a single prompt. It explores the repository the way a developer would, then answers with `path:line` citations:
+
+| Tool | What it does |
+|---|---|
+| `search_code` | Semantic search over code chunks (FAISS + sentence-transformers) |
+| `grep` | Regex search, returns `path:line: text` |
+| `find_usages` | Every reference to an identifier, definitions marked |
+| `get_symbol` | Jump to a function / class / method: location, args, docstring, source |
+| `list_files` / `read_file` | Browse and read code with line numbers |
+
+Safeguards: tools are read-only and work on the analyzed files only (no disk or network access), outputs are size-capped, older tool results are shortened to fit small context windows, repeated calls are flagged, bad calls come back as errors the model can correct, and a step budget (`AGENT_MAX_STEPS`) forces a final answer. The response lists the agent's steps and the files it looked at. Models without tool support (e.g. llama2) automatically fall back to one-shot retrieval. Small models (3B) work but explore less carefully; `qwen2.5-coder:7b` or `llama3.1:8b` give better answers.
+
+After any analysis, `POST /question` asks follow-up questions about the same repo.
 
 ## 🔌 API
 
