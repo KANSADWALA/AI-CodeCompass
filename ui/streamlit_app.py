@@ -132,6 +132,67 @@ def render_findings(findings, analyzers):
         st.dataframe(view, use_container_width=True, hide_index=True)
         st.download_button("📥 Download findings (CSV)", view.to_csv(index=False).encode("utf-8"),
                            "findings.csv", key="findings_download")
+        render_fix_panel(view.to_dict("records"))
+
+
+def render_fix_panel(findings):
+    """Fix-it agent: propose a patch for one finding, review the diff, then apply or reject it."""
+    st.markdown("#### 🩹 Fix a finding")
+    if not findings:
+        return
+    labels = [f"[{f['severity']}] {f['file']}:{f['line']} {f['rule']}: {str(f['message'])[:80]}" for f in findings]
+    choice = st.selectbox("Finding", range(len(findings)), format_func=labels.__getitem__, key="fix_choice")
+    note = st.text_input("Extra instructions (optional)", key="fix_note")
+    if st.button("Propose fix", key="fix_propose"):
+        with st.spinner("Writing and checking a patch..."):
+            try:
+                res = requests.post(f"{API_URL}/fix", timeout=REQUEST_TIMEOUT,
+                                    json={"finding": findings[choice], "instruction": note})
+            except requests.RequestException as e:
+                st.error(f"Request failed: {e}")
+                return
+        if res.status_code == 200:
+            st.session_state.fix_proposal = res.json()
+        else:
+            st.session_state.fix_proposal = None
+            st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
+                "application/json") else res.text)
+
+    applied = st.session_state.get("fix_applied")
+    if applied:
+        st.success(f"Applied to {applied['file']} in the analyzed copy. Download the patch and run "
+                   f"`git apply codecompass_fix.patch` to change your files.")
+        st.download_button("📥 Download patch", applied["patch"].encode("utf-8"), "codecompass_fix.patch",
+                           key="fix_patch")
+    proposal = st.session_state.get("fix_proposal")
+    if not proposal:
+        return
+    checks = proposal.get("checks") or {}
+    st.caption(f"Proposed for {proposal['file']} (lines {proposal['region'][0]}-{proposal['region'][1]}) · "
+               f"syntax {checks.get('syntax')} · {checks.get('changed_lines')} lines changed"
+               + {True: " · finding resolved ✅", False: " · finding still reported ⚠️"}.get(
+                   checks.get("finding_resolved"), ""))
+    st.code(proposal["diff"], language="diff")
+    st.caption("The checks confirm the code parses and adds no new analyzer findings. They can't prove behaviour "
+               "is unchanged, so read the diff before applying.")
+    col1, col2 = st.columns(2)
+    if col1.button("✅ Apply", key="fix_apply"):
+        res = requests.post(f"{API_URL}/fix/{proposal['id']}/apply", timeout=60)
+        st.session_state.fix_proposal = None
+        if res.status_code == 200:
+            body = res.json()
+            st.session_state.fix_applied = body
+            last = st.session_state.get("last_result")
+            if isinstance(last, dict) and last.get("code_files"):  # re-runs reuse these files; keep the fix
+                last["code_files"][body["file"]] = body["new_content"]
+                (last.get("parsed_code") or {}).pop(body["file"], None)  # re-parsed on the next run
+            st.rerun()
+        else:
+            st.error(res.json().get("detail", res.text))
+    if col2.button("✖ Reject", key="fix_reject"):
+        requests.delete(f"{API_URL}/fix/{proposal['id']}", timeout=60)
+        st.session_state.fix_proposal = None
+        st.rerun()
 
 
 def save_logs(data, task_type, repo_label):

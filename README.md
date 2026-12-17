@@ -171,6 +171,16 @@ Pick **auto** and describe what you want, e.g. *"Explain this repo and tell me w
 
 The plan is validated: unknown tasks and duplicates are dropped, and a `qa` step without a question gets the request itself. If the LLM returns no usable JSON, a keyword plan is used instead. Small models tend to under-plan, so tasks the request clearly names (fix, docs, overview, ...) are added if the LLM left them out. A failing step is reported and the others still run. The combined opening goes through the same self-check as Q&A answers, and it is dropped if it cites files or names that don't exist.
 
+## 🩹 Fix-it agent (human approval required)
+
+In the findings table, pick a finding and press **Propose fix** (or call `POST /fix` with a `finding`, or a `file` + `line` + `instruction`). Nothing changes until you approve:
+
+1. The model rewrites only a bounded region: the enclosing function, or a few lines around the finding. The diff is computed by the app, not written by the model, and echoed context lines are removed.
+2. Before you see it, the patch must: actually change something, change at most 80 lines, call no function that exists nowhere in the repo, and for Python, parse and add no new ruff/bandit findings, with the original finding gone. A failing attempt gets one retry with the problem explained; otherwise the fix is refused with the reason.
+3. You review the diff and **Apply** (`POST /fix/{id}/apply`) or **Reject** (`DELETE /fix/{id}`). Applying updates the analyzed copy, so later questions see the change, and gives you a patch to `git apply`. A proposal can only be applied once, and it is refused if the file changed since it was proposed.
+
+The checks can't prove behaviour is unchanged (a live run caught a "fix" that made a loop variable a tuple), so read the diff before applying. Large refactors, like splitting a complexity-22 function, are usually refused as too big for one focused fix.
+
 ## 🛠️ How the Refactor agent works
 
 Refactor runs real static analyzers on the Python files first, then the LLM ranks and explains what they measured (it is told not to invent issues):
@@ -192,6 +202,9 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 | POST | `/analyze` | Analyze a GitHub URL, or files returned by an earlier call (`code_files`, `parsed_code`) |
 | POST | `/analyze-zip` | Analyze an uploaded zip (multipart form: `file`, `task_type`, `user_query`, ...) |
 | POST | `/question` | Ask a follow-up question about the repo indexed by the last `qa` run |
+| POST | `/fix` | Propose a patch for a finding or instruction (nothing is changed yet) |
+| POST | `/fix/{id}/apply` | Apply an approved proposal to the analyzed copy; returns the patch |
+| DELETE | `/fix/{id}` | Reject a proposal |
 | POST | `/parse-files` | Parse `{path: content}` files without the LLM |
 | GET | `/supported-languages` | Parser languages and extensions |
 

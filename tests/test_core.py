@@ -135,7 +135,7 @@ def client():
     with TestClient(app) as c:
         last_repo.clear()
         fake = FakeLLM()
-        for name in ("summary", "doc_generator", "refactor", "qa", "planner"):
+        for name in ("summary", "doc_generator", "refactor", "qa", "planner", "fixer"):
             agents[name].llm = fake
         agents["qa"].chat = FakeChat()
         c.fake = fake
@@ -222,3 +222,31 @@ def test_auto_two_questions_and_failing_step(client, monkeypatch):
 def test_auto_without_request_plans_summary(client):
     body = client.post("/analyze", json={"task_type": "auto", "code_files": {"m.py": PY_SRC}}).json()
     assert body["success"] and [s["task"] for s in body["metadata"]["plan"]["steps"]] == ["summary"]
+
+
+def test_fix_propose_apply_flow(client, monkeypatch):
+    from api.main import agents
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    lines = PY_SRC.splitlines()
+    line = next(i for i, x in enumerate(lines, 1) if x.startswith("def top"))
+    monkeypatch.setattr(agents["fixer"].llm, "invoke", lambda p: "```python\ndef top():\n    return 2\n```")
+    prop = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 2"}).json()
+    assert "+    return 2" in prop["diff"] and "new_content" not in prop
+    applied = client.post(f"/fix/{prop['id']}/apply").json()
+    assert applied["applied"] and "return 2" in applied["new_content"]
+    assert client.post(f"/fix/{prop['id']}/apply").status_code == 404          # can't apply twice
+    # a proposal made before that change is now stale
+    monkeypatch.setattr(agents["fixer"].llm, "invoke", lambda p: "```python\ndef top():\n    return 3\n```")
+    stale = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 3"})
+    monkeypatch.setattr(agents["fixer"].llm, "invoke", lambda p: "```python\ndef top():\n    return 4\n```")
+    other = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 4"}).json()
+    assert client.post(f"/fix/{other['id']}/apply").status_code == 200
+    assert stale.status_code == 200 and client.post(f"/fix/{stale.json()['id']}/apply").status_code == 409
+
+
+def test_fix_errors(client):
+    assert client.post("/fix", json={"file": "m.py", "instruction": "x"}).status_code == 400   # nothing analyzed
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    assert client.post("/fix", json={"instruction": "x"}).status_code == 400
+    assert client.post("/fix", json={"file": "zz.py", "instruction": "x"}).status_code == 422
+    assert client.delete("/fix/nope").status_code == 404

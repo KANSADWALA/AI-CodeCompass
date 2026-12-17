@@ -1,6 +1,8 @@
 import logging
 import os
 import time
+import threading
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -12,6 +14,7 @@ load_dotenv()
 
 from agents.code_fetcher import CodeFetcherAgent  # noqa: E402  (after load_dotenv so env vars apply)
 from agents.doc_generator import DocumentationGenerator  # noqa: E402
+from agents.fixer_agent import FixerAgent, sha  # noqa: E402
 from agents.parser_agent import ParserAgent  # noqa: E402
 from agents.qa_agent import QAAgent  # noqa: E402
 from agents.refactor_agent import RefactorAgent  # noqa: E402
@@ -48,6 +51,7 @@ async def lifespan(app: FastAPI):
         "doc_generator": DocumentationGenerator(),
         "refactor": RefactorAgent(),
         "planner": PlannerAgent(),
+        "fixer": FixerAgent(),
     })
     workflow = CodeCompassWorkflow(agents)
     logger.info(f"AI CodeCompass ready with agents: {list(agents)}")
@@ -238,6 +242,68 @@ def ask_question(request: QuestionRequest):
         logger.exception("Question answering failed")
         raise HTTPException(status_code=502, detail=f"Question answering failed: {e}") from e
     return QuestionResponse(**result)
+
+
+# ---------- fix-it agent: propose -> (user reviews diff) -> apply or reject ----------
+
+MAX_PROPOSALS = 20
+proposals: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+repo_lock = threading.Lock()  # apply mutates last_repo while other requests may read it
+
+
+class FixRequest(BaseModel):
+    file: Optional[str] = None
+    line: Optional[int] = Field(None, ge=1)
+    instruction: str = Field("", max_length=2000)
+    finding: Optional[Dict[str, Any]] = None  # one entry from /analyze "findings"
+
+
+@app.post("/fix")
+def propose_fix(request: FixRequest):
+    """Propose a patch. Nothing is changed until /fix/{id}/apply is called."""
+    if not last_repo.get("code_files"):
+        raise HTTPException(status_code=400, detail="No repository analyzed yet; run /analyze first")
+    if not request.file and not (request.finding or {}).get("file"):
+        raise HTTPException(status_code=400, detail="Give a file (or a finding that has one)")
+    result = agents["fixer"].propose(workflow.repo_index(CodeCompassState(**last_repo)), request.file or "",
+                                     request.line, request.instruction, request.finding)
+    if not result["ok"]:
+        raise HTTPException(status_code=422, detail=result["error"])
+    proposal = result["proposal"]
+    with repo_lock:
+        proposals[proposal["id"]] = proposal
+        while len(proposals) > MAX_PROPOSALS:
+            proposals.popitem(last=False)
+    return {k: v for k, v in proposal.items() if k not in ("new_content", "original_sha")}
+
+
+@app.post("/fix/{proposal_id}/apply")
+def apply_fix(proposal_id: str):
+    """Apply an approved proposal to the analyzed repo (in memory) and return the patch to download."""
+    with repo_lock:
+        proposal = proposals.get(proposal_id)
+        if proposal is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired proposal (already applied or rejected?)")
+        current = last_repo.get("code_files", {}).get(proposal["file"])
+        if current is None or sha(current) != proposal["original_sha"]:
+            proposals.pop(proposal_id)
+            raise HTTPException(status_code=409, detail="The file changed since this fix was proposed; propose it again")
+        proposals.pop(proposal_id)
+        code_files = {**last_repo["code_files"], proposal["file"]: proposal["new_content"]}
+        parsed = {**last_repo.get("parsed_code", {}),
+                  **agents["parser"].parse_files({proposal["file"]: proposal["new_content"]})}
+        last_repo.update(code_files=code_files, parsed_code=parsed)
+    return {"applied": True, "file": proposal["file"], "patch": proposal["diff"],
+            "new_content": proposal["new_content"],
+            "note": "Applied to the analyzed copy. To change your files, run: git apply <patch file>"}
+
+
+@app.delete("/fix/{proposal_id}")
+def reject_fix(proposal_id: str):
+    with repo_lock:
+        if proposals.pop(proposal_id, None) is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired proposal")
+    return {"rejected": True}
 
 
 @app.post("/parse-files")
