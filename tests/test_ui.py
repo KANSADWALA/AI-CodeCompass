@@ -43,3 +43,49 @@ def test_dashboard_uses_parser_languages(monkeypatch):
     assert not at.exception, at.exception
     metrics = {m.label: m.value for m in at.metric}
     assert metrics["Languages"] == "1" and metrics["Lines"] == "20" and metrics["Skipped files"] == "1"
+
+
+STORAGE = {"memory_enabled": True, "db_path": "data/codecompass.db", "db_bytes": 4096, "store_dir": "data/repos",
+           "current": "abc", "unused_files": [], "total_bytes": 2_000_000,
+           "repos": [{"repo_id": "abc", "label": "demo", "updated": 1.7e9, "path": "data/repos/x.sqlite",
+                      "bytes": 1_995_904, "conversations": 2, "runs": 3}]}
+
+
+class FakeRes:
+    status_code = 200
+    headers = {"content-type": "application/json"}
+
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
+def fake_get(url, **kw):
+    if url.endswith("/storage"):
+        return FakeRes(STORAGE)
+    raise __import__("requests").RequestException("offline")
+
+
+def test_cleanup_prompt_after_results(monkeypatch):
+    from unittest import mock
+    at = app(monkeypatch)
+    with mock.patch("requests.get", fake_get):
+        at.run()
+    assert not at.exception, at.exception
+    assert any("Done with this repo?" in m.value and "1.9 MB" in m.value for m in at.markdown)
+    with mock.patch("requests.get", fake_get):
+        at.button(key="cleanup_keep").click().run()
+        at.run()   # AppTest doesn't follow st.rerun()
+    assert not any("Done with this repo?" in m.value for m in at.markdown)   # "Keep it" hides it
+
+
+def test_storage_page_lists_data(monkeypatch):
+    from unittest import mock
+    at = app(monkeypatch)
+    with mock.patch("requests.get", fake_get), mock.patch("streamlit_option_menu.option_menu", return_value="Storage"):
+        at.run()
+    assert not at.exception, at.exception
+    metrics = {m.label: m.value for m in at.metric}
+    assert metrics["Remembered repos"] == "1" and at.dataframe[0].value["Repo"][0] == "demo"

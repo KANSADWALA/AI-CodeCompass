@@ -119,3 +119,33 @@ def test_latest_repo_with_frozen_clock(tmp_path, monkeypatch):
     assert m.load_repo()["repo_id"] == b
     a = m.save_repo({"a.py": "x"}, {}, None)                # re-saving makes it the latest again
     assert m.load_repo()["repo_id"] == a
+
+
+def test_delete_repo_and_storage(tmp_path):
+    from core.file_store import FileStore
+    m = store(tmp_path)
+    fs = FileStore.create({"a.py": "x = 1\n"})
+    rid = m.save_repo(fs, fs.parsed, "big")
+    small = m.save_repo({"b.py": "y"}, {}, "small")
+    m.add_turn(m.conversation(None, rid), "q", "a", {})
+    m.record_run(rid, "refactor", [])
+    info = m.storage()
+    big = next(r for r in info["repos"] if r["repo_id"] == rid)
+    assert big["bytes"] > 0 and big["conversations"] == 1 and big["runs"] == 1 and info["total_bytes"] > 0
+    assert m.delete_repo(rid) and not m.delete_repo(rid)
+    import os
+    assert not os.path.exists(fs.path) and m.load_repo(rid) is None and m.load_repo(small)
+    assert not m._exec("SELECT 1 FROM runs WHERE repo_id=?", (rid,))
+
+
+def test_delete_all_removes_unused_files(tmp_path):
+    from core.file_store import FileStore
+    m = store(tmp_path)
+    fs = FileStore.create({"a.py": "x"})
+    m.save_repo(fs, fs.parsed, "r")
+    orphan = FileStore.create({"o.py": "y"})          # e.g. left by a failed run
+    assert [f["path"] for f in m.storage()["unused_files"]] == [orphan.path]
+    out = m.delete_all()
+    import os
+    assert out["repos_deleted"] == 1 and out["not_deleted"] == [] and out["bytes_freed"] > 0
+    assert not os.path.exists(fs.path) and not os.path.exists(orphan.path) and m.storage()["repos"] == []

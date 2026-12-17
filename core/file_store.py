@@ -63,11 +63,44 @@ class _Db:
             self.conn.commit()
 
 
+_dbs: Dict[str, _Db] = {}   # one connection per store file, so deleting it can close that connection first
+_dbs_lock = threading.Lock()
+
+
+def _db_for(path: str) -> _Db:
+    key = os.path.abspath(path)
+    with _dbs_lock:
+        if key not in _dbs:
+            _dbs[key] = _Db(path)
+        return _dbs[key]
+
+
+def delete_store(path: str) -> bool:
+    """Close a store's connection and delete its file. False if it couldn't be deleted (in use)."""
+    with _dbs_lock:
+        db = _dbs.pop(os.path.abspath(path), None)
+    if db:
+        with db.lock:
+            db.conn.close()
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    for extra in (path + "-journal", path + "-wal", path + "-shm"):
+        try:
+            os.remove(extra)
+        except OSError:
+            pass
+    return True
+
+
 class FileStore(Mapping):
     """path -> content, on disk. `view(paths)` gives a filtered store over the same file without copying."""
 
     def __init__(self, path: str, paths: Optional[Iterable[str]] = None, _db: Optional[_Db] = None):
-        self._db = _db or _Db(path)
+        self._db = _db or _db_for(path)
         self.path = path
         self._paths = sorted(paths) if paths is not None else [r[0] for r in self._db.query(
             "SELECT path FROM files ORDER BY path")]

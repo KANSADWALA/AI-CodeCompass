@@ -368,6 +368,43 @@ def list_repos():
             "memory_enabled": agents["memory"].enabled}
 
 
+@app.get("/storage")
+def get_storage():
+    """Everything kept on disk: remembered repos (with sizes), unused store files and the memory database."""
+    return {**agents["memory"].storage(), "current": last_repo.get("repo_id")}
+
+
+def _forget_current() -> Optional[str]:
+    """Drop the in-process copy of the current repo (and its search index); returns its store file, if any."""
+    with repo_lock:
+        files = last_repo.get("code_files")
+        last_repo.clear()
+        proposals.clear()
+    agents["vector_store"].clear()
+    return files.path if isinstance(files, FileStore) else None
+
+
+@app.delete("/repos/{repo_id}")
+def delete_repo(repo_id: str):
+    """Delete a repo's stored copy, conversations and run history. The original repo/folder is never touched."""
+    memory = agents["memory"]
+    store = _forget_current() if repo_id == last_repo.get("repo_id") else None
+    found = memory.delete_repo(repo_id)
+    if store:  # memory off: the current repo's copy isn't in the database, but it's still on disk
+        memory.drop_store(store)
+        found = True
+    if not found:
+        raise HTTPException(status_code=404, detail="Unknown repo; see /storage")
+    return {"deleted": repo_id, **memory.storage()}
+
+
+@app.delete("/storage")
+def delete_all_storage():
+    """Delete every remembered repo, conversation and run, and every leftover store file."""
+    _forget_current()
+    return agents["memory"].delete_all()
+
+
 @app.get("/conversations/{conversation_id}")
 def get_conversation(conversation_id: str):
     messages = agents["memory"].messages(conversation_id)

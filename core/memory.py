@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
-from core.file_store import FileStore, store_dir
+from core.file_store import FileStore, delete_store, store_dir
 from core.file_store import repo_id as _repo_id
 
 logger = logging.getLogger(__name__)
@@ -51,11 +51,8 @@ def repo_id(code_files: Mapping[str, str]) -> str:
     return _repo_id((p, code_files[p]) for p in sorted(code_files))
 
 
-def _remove_store(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:  # still open somewhere (Windows) or already gone: the next sweep gets it
-        pass
+def _remove_store(path: str) -> bool:
+    return delete_store(path)  # False if still open elsewhere (Windows): the next sweep gets it
 
 
 def finding_key(f: Dict[str, Any]) -> str:
@@ -120,7 +117,7 @@ class MemoryStore:
                    "parsed=excluded.parsed, store=excluded.store, updated=excluded.updated",
                    (rid, label, files, parsed, store, time.time()))
         if old and old[0][0] and old[0][0] != store:   # same repo analyzed again: the older copy is redundant
-            self._drop_store(old[0][0])
+            self.drop_store(old[0][0])
         self._prune()
         return rid
 
@@ -180,27 +177,81 @@ class MemoryStore:
         other = self._exec("SELECT store FROM repos WHERE id=?", (new_id,))
         self._exec("DELETE FROM repos WHERE id=?", (new_id,))
         if other and other[0][0] and other[0][0] != store_path:
-            self._drop_store(other[0][0])
+            self.drop_store(other[0][0])
         self._exec("UPDATE repos SET id=? WHERE id=?", (new_id, rid))
         self._exec("UPDATE conversations SET repo_id=? WHERE repo_id=?", (new_id, rid))
         self._exec("UPDATE runs SET repo_id=? WHERE repo_id=?", (new_id, rid))
 
     def _prune(self):
-        old = [r[0] for r in self._exec("SELECT id FROM repos ORDER BY updated DESC LIMIT -1 OFFSET ?", (MAX_REPOS,))]
-        for rid in old:
-            self._exec("DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE repo_id=?)",
-                       (rid,))
-            self._exec("DELETE FROM conversations WHERE repo_id=?", (rid,))
-            self._exec("DELETE FROM runs WHERE repo_id=?", (rid,))
-            store = self._exec("SELECT store FROM repos WHERE id=?", (rid,))
-            self._exec("DELETE FROM repos WHERE id=?", (rid,))
-            if store and store[0][0]:
-                self._drop_store(store[0][0])
+        # Only the old row: a newer view of the same copy keeps the file (drop_store checks)
+        for rid, store in self._exec("SELECT id, store FROM repos ORDER BY updated DESC LIMIT -1 OFFSET ?",
+                                     (MAX_REPOS,)):
+            self._forget_rows(rid)
+            if store:
+                self.drop_store(store)
 
-    def _drop_store(self, path: str) -> None:
-        """Delete a store file unless another remembered repo (another view of it) still uses it."""
-        if not self._exec("SELECT 1 FROM repos WHERE store=? LIMIT 1", (path,)):
-            _remove_store(path)
+    def delete_repo(self, rid: str) -> bool:
+        """Forget a repo: its stored files, conversations and run history. False if it wasn't remembered.
+
+        Filtered views of the same copy (another max_files / include_tests) go with it: they share its files."""
+        row = self._exec("SELECT store FROM repos WHERE id=?", (rid,))
+        if not row:
+            return False
+        if row[0][0]:
+            for (other,) in self._exec("SELECT id FROM repos WHERE store=? AND id<>?", (row[0][0], rid)):
+                self._forget_rows(other)
+        self._forget_rows(rid)
+        if row[0][0]:
+            self.drop_store(row[0][0])
+        return True
+
+    def _forget_rows(self, rid: str) -> None:
+        self._exec("DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE repo_id=?)",
+                   (rid,))
+        self._exec("DELETE FROM conversations WHERE repo_id=?", (rid,))
+        self._exec("DELETE FROM runs WHERE repo_id=?", (rid,))
+        self._exec("DELETE FROM repos WHERE id=?", (rid,))
+
+    def delete_all(self) -> Dict[str, Any]:
+        """Forget every repo and delete every store file, then shrink the database file."""
+        before = self.storage()
+        for repo in before["repos"]:
+            self.delete_repo(repo["repo_id"])
+        self._exec("DELETE FROM messages")  # conversations whose repo was already gone
+        self._exec("DELETE FROM conversations")
+        self._exec("DELETE FROM runs")
+        left = [f["path"] for f in self.storage()["unused_files"] if not _remove_store(f["path"])]
+        self._exec("VACUUM")
+        return {"repos_deleted": len(before["repos"]), "bytes_freed": before["total_bytes"] - self.storage()["total_bytes"],
+                "not_deleted": left}
+
+    def storage(self) -> Dict[str, Any]:
+        """What is kept on disk: each remembered repo (size, conversations, runs), unused store files, the DB."""
+        repos, live = [], set()
+        for rid, label, updated, store, inline, convs, runs in self._exec(
+                "SELECT r.id, r.label, r.updated, r.store, LENGTH(r.files) + LENGTH(r.parsed), "
+                "(SELECT COUNT(*) FROM conversations c WHERE c.repo_id = r.id), "
+                "(SELECT COUNT(*) FROM runs u WHERE u.repo_id = r.id) FROM repos r ORDER BY r.updated DESC"):
+            size = inline or 0
+            if store:
+                live.add(os.path.abspath(store))
+                size = os.path.getsize(store) if os.path.exists(store) else 0
+            repos.append({"repo_id": rid, "label": label, "updated": updated, "path": store or self.path,
+                          "bytes": size, "conversations": convs, "runs": runs})
+        folder = store_dir()
+        unused = [{"path": str(f), "bytes": f.stat().st_size} for f in (folder.glob("*.sqlite") if folder.exists()
+                  else []) if os.path.abspath(f) not in live]
+        db_bytes = os.path.getsize(self.path) if self.enabled and self.path != ":memory:" and os.path.exists(
+            self.path) else 0
+        total = db_bytes + sum(r["bytes"] for r in repos if r["path"] != self.path) + sum(f["bytes"] for f in unused)
+        return {"memory_enabled": self.enabled, "db_path": self.path, "db_bytes": db_bytes,
+                "store_dir": str(folder), "repos": repos, "unused_files": unused, "total_bytes": total}
+
+    def drop_store(self, path: str) -> bool:
+        """Delete a store file unless a remembered repo (another view of it) still uses it."""
+        if self._exec("SELECT 1 FROM repos WHERE store=? LIMIT 1", (path,)):
+            return False
+        return _remove_store(path)
 
     def _sweep_stores(self, min_age_s: float = 3600):
         """Delete store files no repo points to (failed runs, pruned repos whose file was still open)."""

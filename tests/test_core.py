@@ -385,3 +385,12 @@ def test_big_repo_flow_stays_on_disk(client, monkeypatch):
     assert "return 2" in stored["code_files"]["m.py"] and "m.py" in stored["parsed_code"]
     gone = client.post("/analyze", json={"task_type": "summary", "repo_id": "nope"}).json()
     assert not gone["success"] and "analyze it again" in gone["result"]
+    # The user removes the repo's data when done: stored copy, history and the in-process copy all go
+    path = last_repo["code_files"].path
+    listed = client.get("/storage").json()
+    assert listed["current"] == new_id and any(r["repo_id"] == new_id for r in listed["repos"])
+    after = client.delete(f"/repos/{new_id}").json()
+    import os
+    assert not os.path.exists(path) and not last_repo and all(r["repo_id"] != new_id for r in after["repos"])
+    assert client.delete(f"/repos/{new_id}").status_code == 404
+    assert client.delete("/storage").json()["not_deleted"] == []

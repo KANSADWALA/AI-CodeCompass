@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 
 import altair as alt
 import pandas as pd
@@ -13,6 +14,7 @@ from streamlit_option_menu import option_menu
 load_dotenv()
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+LOG_DIR = Path(__file__).resolve().parent.parent / "logs"   # run summaries written by this UI
 REQUEST_TIMEOUT = 3600  # seconds; a refactor of a very big repo on a local model can take tens of minutes
 
 TASKS = {
@@ -45,7 +47,103 @@ def error_detail(res) -> str:
     return res.text[:500]
 
 
-for key, default in (("last_result", None), ("last_source", None), ("results_cache", {})):
+def fmt_bytes(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:,.0f} {unit}" if unit == "B" else f"{n:,.1f} {unit}"
+        n /= 1024
+
+
+def get_storage():
+    """/storage from the API, or None if it can't be reached."""
+    try:
+        res = requests.get(f"{API_URL}/storage", timeout=5)
+        return res.json() if res.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def log_files():
+    """Run summaries this UI wrote (logs/analysis_summary_*.json, logs/skipped_files_*.csv)."""
+    if not LOG_DIR.exists():
+        return []
+    return sorted([*LOG_DIR.glob("analysis_summary_*.json"), *LOG_DIR.glob("skipped_files_*.csv")])
+
+
+def remove_files(paths) -> int:
+    removed = 0
+    for p in paths:
+        try:
+            Path(p).unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def reset_results():
+    st.session_state.update(results_cache={}, last_result=None, last_source=None, run_logs=[])
+    st.session_state.pop("fix", None)
+
+
+@st.dialog("Remove this repo's data?")
+def confirm_remove_repo(rid, label, size, logs):
+    st.markdown(f"This deletes what CodeCompass stored for **{label}** on this PC:")
+    st.markdown(f"- its copy of the files and parse results ({size})\n- its Q&A conversations and run history")
+    also_logs = st.checkbox(f"Also delete the {len(logs)} run summary file(s) in `{LOG_DIR}`", value=True,
+                            disabled=not logs) if logs else False
+    st.caption("The original repo or folder is never touched. You can analyze it again any time.")
+    yes, no = st.columns(2)
+    if yes.button("Delete", type="primary", use_container_width=True):
+        try:
+            res = requests.delete(f"{API_URL}/repos/{rid}", timeout=30)
+        except requests.RequestException as e:
+            st.error(f"Request failed: {e}")
+            return
+        if res.status_code not in (200, 404):
+            st.error(f"Error {res.status_code}: {error_detail(res)}")
+            return
+        removed = remove_files(logs) if also_logs else 0
+        reset_results()
+        st.session_state["flash"] = f"Removed the stored data of {label}" + (
+            f" and {removed} log file(s)." if removed else ".")
+        st.rerun()
+    if no.button("Cancel", use_container_width=True):
+        st.rerun()
+
+
+@st.dialog("Delete everything CodeCompass stored?")
+def confirm_remove_all(info, logs):
+    st.markdown(f"- **{len(info['repos'])}** remembered repo(s), their conversations and run history\n"
+                f"- **{len(info['unused_files'])}** leftover repo copies\n"
+                f"- **{len(logs)}** run summary file(s) in `{LOG_DIR}`")
+    st.caption("Total about " + fmt_bytes(info["total_bytes"] + sum(Path(p).stat().st_size for p in logs))
+               + ". Original repos and folders are never touched. This can't be undone.")
+    yes, no = st.columns(2)
+    if yes.button("Delete everything", type="primary", use_container_width=True):
+        try:
+            res = requests.delete(f"{API_URL}/storage", timeout=120)
+        except requests.RequestException as e:
+            st.error(f"Request failed: {e}")
+            return
+        if res.status_code != 200:
+            st.error(f"Error {res.status_code}: {error_detail(res)}")
+            return
+        out = res.json()
+        removed = remove_files(logs)
+        reset_results()
+        left = out.get("not_deleted") or []
+        st.session_state["flash"] = (f"Deleted {out.get('repos_deleted', 0)} repo(s), freed "
+                                     f"{fmt_bytes(out.get('bytes_freed', 0))}, removed {removed} log file(s)."
+                                     + (f" {len(left)} file(s) were in use; they'll be removed on the next start."
+                                        if left else ""))
+        st.rerun()
+    if no.button("Cancel", use_container_width=True):
+        st.rerun()
+
+
+for key, default in (("last_result", None), ("last_source", None), ("results_cache", {}), ("run_logs", [])):
     st.session_state.setdefault(key, default)
 
 
@@ -54,8 +152,8 @@ with st.sidebar:
     st.caption("Agentic codebase assistant, running on local models")
     selected = option_menu(
         menu_title=None,
-        options=["Analyze Repo", "Dashboard", "About"],
-        icons=["code-slash", "bar-chart", "info-circle"],
+        options=["Analyze Repo", "Dashboard", "Storage", "About"],
+        icons=["code-slash", "bar-chart", "hdd", "info-circle"],
         default_index=0,
     )
     health = backend_health()
@@ -323,13 +421,15 @@ def render_fix_panel(findings, key):
 
 
 def save_logs(data, task_type, repo_label):
-    """Write a JSON summary (and skipped-file CSV) of the run to logs/."""
+    """Write a JSON summary (and skipped-file CSV) of the run to logs/; returns the files written."""
     now_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    os.makedirs("logs", exist_ok=True)
+    LOG_DIR.mkdir(exist_ok=True)
+    written = []
     metadata = data.get("metadata", {})
     skipped = metadata.get("skipped_large_files", [])
     if skipped:
-        pd.DataFrame(skipped).to_csv(os.path.join("logs", f"skipped_files_{now_str}.csv"), index=False)
+        written.append(LOG_DIR / f"skipped_files_{now_str}.csv")
+        pd.DataFrame(skipped).to_csv(written[-1], index=False)
     summary = {
         "task_type": task_type,
         "timestamp": datetime.now().isoformat(),
@@ -338,8 +438,10 @@ def save_logs(data, task_type, repo_label):
         "statistics": data.get("statistics", {}),
         "metadata": {k: v for k, v in metadata.items() if k != "file_lines"},
     }
-    with open(os.path.join("logs", f"analysis_summary_{task_type}_{now_str}.json"), "w", encoding="utf-8") as f:
+    written.append(LOG_DIR / f"analysis_summary_{task_type}_{now_str}.json")
+    with open(written[-1], "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
+    return [str(p) for p in written]
 
 
 def run_analysis(source, label, task_type, user_query, max_files, include_tests, repo_zip):
@@ -381,6 +483,35 @@ def run_analysis(source, label, task_type, user_query, max_files, include_tests,
         return None
     return data
 
+
+def render_cleanup_prompt():
+    """After results: offer to delete what was stored for this repo, so nothing piles up unnoticed."""
+    last = st.session_state.last_result
+    rid = (last.get("metadata") or {}).get("repo_id") if isinstance(last, dict) else None
+    if not rid or rid in st.session_state.setdefault("kept_repos", set()):
+        return
+    info = get_storage()
+    repo = next((r for r in (info or {}).get("repos", []) if r["repo_id"] == rid), None)
+    if info is None or (repo is None and info.get("memory_enabled")):
+        return  # nothing stored for it (or the API can't say)
+    label = last.get("_repo_label", "this repo")
+    size = fmt_bytes(repo["bytes"]) if repo else "a temporary copy"
+    logs = [p for p in st.session_state.run_logs if Path(p).exists()]
+    with st.container(border=True):
+        st.markdown(f"**🗑️ Done with this repo?** A copy of its files and its history ({size}) is kept on this PC"
+                    + (f", plus {len(logs)} run summary file(s)" if logs else "")
+                    + " so follow-ups and re-runs are fast.")
+        remove, keep, _ = st.columns([1, 1, 3])
+        if remove.button("Remove its data", key="cleanup_remove", use_container_width=True):
+            confirm_remove_repo(rid, label, size, logs)
+        if keep.button("Keep it", key="cleanup_keep", use_container_width=True,
+                       help="You can remove it later on the Storage page"):
+            st.session_state.kept_repos.add(rid)
+            st.rerun()
+
+
+if "flash" in st.session_state:
+    st.success(st.session_state.pop("flash"))
 
 if selected == "Analyze Repo":
     st.title("🔍 Analyze a codebase")
@@ -426,6 +557,7 @@ if selected == "Analyze Repo":
             if st.session_state.last_source and st.session_state.last_source[0] != source:
                 st.session_state.results_cache = {}  # results of another repo would sit next to this one's
                 st.session_state.pop("fix", None)
+                st.session_state.run_logs = []
             with st.spinner(f"Running {TASKS[task_type][1].lower()}... big repos and local models can take "
                             f"several minutes"):
                 data = run_analysis(source, value, task_type, user_query.strip(), int(max_files), include_tests,
@@ -437,22 +569,23 @@ if selected == "Analyze Repo":
                 st.session_state.results_cache[task_type] = data  # re-inserted: newest last
                 st.session_state.last_result = data
                 st.session_state.last_source = (source, int(max_files), include_tests)
-                save_logs(data, task_type, value)
+                st.session_state.run_logs += save_logs(data, task_type, value)
                 st.rerun()
 
     cache = st.session_state.results_cache
     if cache:
         head, clear = st.columns([5, 1])
         head.markdown(f"## Results for {next(iter(cache.values())).get('_repo_label', 'this repo')}")
-        if clear.button("🧹 Clear results", use_container_width=True):
-            st.session_state.update(results_cache={}, last_result=None, last_source=None)
-            st.session_state.pop("fix", None)
+        if clear.button("🧹 Clear results", use_container_width=True,
+                        help="Clears this page only; stored repo data stays (see Storage)"):
+            reset_results()
             st.rerun()
         order = list(reversed(cache))  # newest result first, so it's the tab that opens
         tabs = st.tabs([f"{TASKS.get(t, ('📦', t))[0]} {TASKS.get(t, ('', t))[1]}" for t in order])
         for tab, task in zip(tabs, order, strict=True):
             with tab:
                 render_result(cache[task], key=task)
+        render_cleanup_prompt()
 
 elif selected == "Dashboard":
     st.title("📊 Repository dashboard")
@@ -534,6 +667,68 @@ elif selected == "Dashboard":
         "statistics": {k: v for k, v in statistics.items() if k != "error_files"},
         "skipped_files": skipped_files,
     }, indent=2), "analysis_summary.json", "application/json", use_container_width=True)
+
+elif selected == "Storage":
+    st.title("💾 Stored data")
+    st.caption("What CodeCompass keeps on this PC. Original repos and folders are never changed or deleted here.")
+    info = get_storage()
+    logs = log_files()
+    if info is None:
+        st.error(f"Backend not reachable at {API_URL}; start it to see and remove stored repos.")
+        st.stop()
+    current = info.get("current")
+    repos = info["repos"]
+    total = info["total_bytes"] + sum(p.stat().st_size for p in logs)
+    c = st.columns(4)
+    c[0].metric("Total on disk", fmt_bytes(total))
+    c[1].metric("Remembered repos", len(repos))
+    c[2].metric("Leftover copies", len(info["unused_files"]))
+    c[3].metric("Run summaries", len(logs))
+
+    st.markdown("### Remembered repos")
+    if not info.get("memory_enabled"):
+        st.info("Memory is off (CODECOMPASS_MEMORY=off): repos aren't remembered; their copies sit in a temp "
+                "folder until removed here or on the next start.")
+    if repos:
+        df = pd.DataFrame([{"Repo": r["label"] or r["repo_id"][:12], "Size": fmt_bytes(r["bytes"]),
+                            "Q&A conversations": r["conversations"], "Runs": r["runs"],
+                            "Last used": datetime.fromtimestamp(r["updated"]).strftime("%d %b %H:%M"),
+                            "Current": "✓" if r["repo_id"] == current else ""} for r in repos])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        picked = st.multiselect("Repos to remove", range(len(repos)),
+                                format_func=lambda i: f"{repos[i]['label'] or repos[i]['repo_id'][:12]} "
+                                                      f"({fmt_bytes(repos[i]['bytes'])})")
+        if st.button("🗑️ Remove selected", disabled=not picked):
+            for i in picked:
+                requests.delete(f"{API_URL}/repos/{repos[i]['repo_id']}", timeout=30)
+                if repos[i]["repo_id"] == current:
+                    reset_results()
+            st.session_state["flash"] = f"Removed {len(picked)} repo(s)."
+            st.rerun()
+    else:
+        st.caption("No repos stored.")
+
+    st.markdown("### Run summaries")
+    if logs:
+        st.caption(f"Written to `{LOG_DIR}` after each run ({fmt_bytes(sum(p.stat().st_size for p in logs))}).")
+        if st.button(f"🗑️ Remove {len(logs)} run summary file(s)"):
+            st.session_state["flash"] = f"Removed {remove_files(logs)} file(s)."
+            st.rerun()
+    else:
+        st.caption("None.")
+
+    st.markdown("### Everything")
+    if st.button("🗑️ Delete all stored data", type="primary", disabled=not (repos or info["unused_files"] or logs)):
+        confirm_remove_all(info, logs)
+    with st.expander("Where things are, and what isn't removed here"):
+        st.markdown(f"""
+- **Memory database** (repos list, conversations, run history): `{info['db_path']}` ({fmt_bytes(info['db_bytes'])})
+- **Repo copies:** `{info['store_dir']}`
+- **Run summaries:** `{LOG_DIR}`
+- **Temporary files** (git clones, uploaded zips, analyzer work folders) are deleted automatically after each run.
+- **Not removed here** (shared tools, not results): Ollama models (`ollama list`, remove with `ollama rm <name>`)
+  and the embedding model cache (`%USERPROFILE%\\.cache\\huggingface\\hub`).
+""")
 
 elif selected == "About":
     st.title("ℹ️ About AI CodeCompass")

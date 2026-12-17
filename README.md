@@ -216,6 +216,8 @@ CodeCompass remembers in a local SQLite file (`data/codecompass.db`, gitignored;
 - **Conversations**: a Q&A run returns `metadata.memory.conversation_id`. Pass it to `/question` and the agent sees the last 3 turns, so "where is *it* called?" works. `GET /conversations/{id}` returns the history. The UI shows a follow-up box under Q&A answers.
 - **Run history**: a refactor run compares itself with the previous run of the same repo (by URL or zip name) and reports how many findings were fixed or are new. Findings are matched without line numbers, so code moving around doesn't count as new.
 
+**Removing stored data.** After results, the UI asks "Done with this repo?" and can delete its copy, conversations, run history and run summaries. The **Storage** page lists everything kept on disk (repo copies in `data/repos/`, the memory database, run summaries in `logs/`) with sizes, and removes single repos or everything. Original repos and folders are never touched. API: `GET /storage`, `DELETE /repos/{repo_id}`, `DELETE /storage`.
+
 The analyzed code is stored in that file, on this machine only. Set `CODECOMPASS_MEMORY=off` to disable memory. A corrupt or locked database turns memory off and logs an error; the app keeps working.
 
 ## 🩹 Fix-it agent (human approval required)
