@@ -201,3 +201,26 @@ def test_sources_ignore_unknown_paths(repo):
     locs = _locations("grep", "2 match(es):\nnot/real.py:3: x\ncore/util.py:1: def helper", repo)
     assert locs == [{"file_path": "core/util.py", "start_line": 1, "end_line": None}]
     assert _collect_sources([{"locations": locs + locs}], repo) == locs  # one entry per file
+
+
+def test_failing_progress_listener_is_ignored():
+    from langchain_core.messages import AIMessage
+    from agents.qa_agent import QAAgent
+    from agents.parser_agent import ParserAgent
+    from core.repo_tools import RepoIndex
+
+    class Chat:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            return AIMessage(content="done")
+
+    def boom(event):
+        raise RuntimeError("listener broke")
+
+    files = {"m.py": "def f():\n    return 1\n"}
+    agent = QAAgent(max_steps=2)
+    agent.chat = Chat()
+    r = agent.answer_question("q", RepoIndex(files, ParserAgent().parse_files(files)), on_event=boom)
+    assert r["answer"] == "done"

@@ -12,7 +12,7 @@ import operator
 import os
 import re
 import uuid
-from typing import Annotated, Any, Dict, List, Optional, TypedDict
+from typing import Annotated, Any, Callable, Dict, List, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, StateGraph
@@ -55,6 +55,17 @@ _TOOL_UNSUPPORTED = re.compile(r"does not support tools|tool.{0,20}not supported
 _LOCATION = re.compile(r"([\w./-]+\.\w+):(\d+)")
 
 
+def _safe(on_event):
+    """Wrap a progress callback so a failing listener (e.g. a closed connection) never breaks the agent."""
+    def emit(event):
+        if on_event:
+            try:
+                on_event(event)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"progress listener failed: {e}")
+    return emit
+
+
 class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
     steps: int
@@ -74,20 +85,26 @@ class QAAgent:
 
     # ---------- public ----------
 
-    def answer_question(self, question: str, repo: RepoIndex, extra_context: Optional[str] = None) -> Dict[str, Any]:
-        """Returns {"answer", "sources", "steps", "mode", "verification"}."""
+    def answer_question(self, question: str, repo: RepoIndex, extra_context: Optional[str] = None,
+                        on_event: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+        """Returns {"answer", "sources", "steps", "mode", "verification"}.
+
+        on_event, if given, is called live with {"type": "thinking" | "tool_call" | "tool_result" | "check" |
+        "fallback", ...} as the agent works, so a UI can show progress. Errors in on_event are ignored."""
         question = (question or "").strip()
         if not question:
             return {"answer": "Please enter a question.", "sources": [], "steps": [], "mode": "none",
                     "verification": {"status": "skipped"}}
         if extra_context:
             question += f"\n\nAdditional context from the user:\n{extra_context}"
+        emit = _safe(on_event)
         try:
-            return self._run_agent(question, repo)
+            return self._run_agent(question, repo, emit)
         except Exception as e:
             if not _TOOL_UNSUPPORTED.search(str(e)):
                 raise
             logger.warning(f"Model cannot call tools ({e}); falling back to retrieval-only answer")
+            emit({"type": "fallback", "reason": "model has no tool support"})
             result = self._verify_once(self._rag_answer(question, repo), repo)
             result["mode"] = "rag (model has no tool support; use e.g. qwen2.5 or llama3.1)"
             return result
@@ -101,13 +118,15 @@ class QAAgent:
 
     # ---------- agent loop ----------
 
-    def _run_agent(self, question: str, repo: RepoIndex) -> Dict[str, Any]:
+    def _run_agent(self, question: str, repo: RepoIndex,
+                   emit: Callable[[Dict[str, Any]], None] = lambda e: None) -> Dict[str, Any]:
         tools = {t.name: t for t in build_tools(repo)}
         model = self.chat.bind_tools(list(tools.values()))
         cache: Dict[str, str] = {}
         verifier = AnswerVerifier(repo)
 
         def agent_node(state: AgentState):
+            emit({"type": "thinking", "round": state["steps"] + 1})
             reply = model.invoke(_compact_history(state["messages"]))
             return {"messages": [_recover_text_tool_calls(reply, tools)]}
 
@@ -116,10 +135,12 @@ class QAAgent:
             calls = last.tool_calls[:MAX_CALLS_PER_TURN]
             out, trace = [], []
             for call in last.tool_calls:  # every call needs an answer, or the chat API rejects the history
+                emit({"type": "tool_call", "tool": call["name"], "args": call.get("args", {})})
                 if call not in calls:
                     result = "Skipped: too many tool calls in one turn; make fewer, focused calls."
                 else:
                     result = _run_tool(tools, cache, call)
+                emit({"type": "tool_result", "tool": call["name"], "preview": result[:300]})
                 out.append(ToolMessage(content=result, tool_call_id=call["id"], name=call["name"]))
                 trace.append({"tool": call["name"], "args": call.get("args", {}), "result_preview": result[:300],
                               "locations": _locations(call["name"], result, repo)})
@@ -140,6 +161,8 @@ class QAAgent:
             seen = [loc for step in state["trace"] for loc in step.get("locations", [])]
             check = verifier.verify(answer, seen)
             update = {"checks": [(answer, check)]}
+            emit({"type": "check", "ok": check["ok"], "errors": check["errors"],
+                  "revising": not check["ok"] and state["revisions"] < self.max_revisions})
             if not check["ok"] and state["revisions"] < self.max_revisions:
                 logger.info(f"Self-check failed ({len(check['errors'])} errors); asking for a revision")
                 update.update(messages=[HumanMessage(feedback_message(check))],

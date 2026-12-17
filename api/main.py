@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+import queue
 import time
 import threading
 from collections import OrderedDict
@@ -8,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -171,9 +174,9 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
         if result.refactor_findings or result.analyzer_status:
             remembered["trend"] = memory.findings_trend(label, rid, result.refactor_findings)
         memory.record_run(rid, request.task_type, result.refactor_findings if result.analyzer_status else None)
-        if request.task_type == "qa" and result.qa_response:
+        if request.task_type in ("qa", "auto") and result.qa_response:  # auto counts when a Q&A step ran
             cid = memory.conversation(request.conversation_id, rid)
-            memory.add_turn(cid, request.user_query or "", result.qa_response, {"sources": result.qa_sources})
+            memory.add_turn(cid, request.user_query or "", output, {"sources": result.qa_sources})
             remembered["conversation_id"] = cid
 
         return AnalyzeResponse(
@@ -261,9 +264,8 @@ def analyze_zip(
     return response
 
 
-@app.post("/question", response_model=QuestionResponse)
-def ask_question(request: QuestionRequest):
-    """Ask a follow-up question about the repository from the most recent analysis"""
+def _prepare_question(request: QuestionRequest):
+    """Pick the repo (conversation's, repo_id's or the current one) and build the agent's context."""
     if workflow is None:
         raise HTTPException(status_code=503, detail="Workflow not initialized")
     memory = agents["memory"]
@@ -281,14 +283,53 @@ def ask_question(request: QuestionRequest):
     snapshot = dict(last_repo)
     cid = memory.conversation(request.conversation_id, snapshot.get("repo_id") or "")
     context = "\n\n".join(c for c in (memory.history_context(cid), request.context) if c) or None
-    repo = workflow.repo_index(CodeCompassState(**snapshot))
+    return snapshot, cid, context, workflow.repo_index(CodeCompassState(**snapshot))
+
+
+def _answer(request: QuestionRequest, prepared, on_event=None) -> QuestionResponse:
+    snapshot, cid, context, repo = prepared
+    result = agents["qa"].answer_question(request.question, repo, extra_context=context, on_event=on_event)
+    agents["memory"].add_turn(cid, request.question, result["answer"],
+                              {"sources": result["sources"], "mode": result["mode"]})
+    return QuestionResponse(**result, conversation_id=cid, repo_id=snapshot.get("repo_id"))
+
+
+@app.post("/question", response_model=QuestionResponse)
+def ask_question(request: QuestionRequest):
+    """Ask a follow-up question about the repository from the most recent analysis"""
+    prepared = _prepare_question(request)
     try:
-        result = agents["qa"].answer_question(request.question, repo, extra_context=context)
+        return _answer(request, prepared)
     except Exception as e:  # usually Ollama unreachable or the model missing
         logger.exception("Question answering failed")
         raise HTTPException(status_code=502, detail=f"Question answering failed: {e}") from e
-    memory.add_turn(cid, request.question, result["answer"], {"sources": result["sources"], "mode": result["mode"]})
-    return QuestionResponse(**result, conversation_id=cid, repo_id=snapshot.get("repo_id"))
+
+
+@app.post("/question/stream")
+def ask_question_stream(request: QuestionRequest):
+    """Same as /question, but streams the agent's steps as they happen: one JSON object per line.
+
+    Events: thinking, tool_call, tool_result, check, fallback; then exactly one final
+    {"type": "answer", ...QuestionResponse} or {"type": "error", "detail"}."""
+    prepared = _prepare_question(request)  # bad requests fail fast with a normal HTTP error
+    events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+    def work():
+        try:
+            events.put({"type": "answer", **_answer(request, prepared, on_event=events.put).model_dump()})
+        except Exception as e:  # noqa: BLE001 - reported to the client as an event
+            logger.exception("Streaming question failed")
+            events.put({"type": "error", "detail": f"Question answering failed: {e}"})
+        finally:
+            events.put(None)
+
+    def lines():
+        threading.Thread(target=work, daemon=True).start()
+        # ponytail: if the client disconnects the worker still finishes (an LLM call can't be cancelled)
+        while (event := events.get()) is not None:
+            yield json.dumps(event, default=str) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
 
 
 @app.get("/repos")

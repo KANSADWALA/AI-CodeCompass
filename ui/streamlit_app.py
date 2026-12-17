@@ -135,19 +135,55 @@ def render_followups(cid):
         question = st.text_input("Ask a follow-up about this answer or the repo")
         asked = st.form_submit_button("Ask")
     if asked and question.strip():
-        with st.spinner("Thinking..."):
-            try:
-                res = requests.post(f"{API_URL}/question", timeout=REQUEST_TIMEOUT,
-                                    json={"question": question.strip(), "conversation_id": cid})
-            except requests.RequestException as e:
-                st.error(f"Request failed: {e}")
-                return
-        if res.status_code != 200:
-            st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
-                "application/json") else res.text)
-            return
-        history.append({"question": question.strip(), "answer": res.json()["answer"]})
-        st.rerun()
+        answer = stream_question(question.strip(), cid)
+        if answer is not None:
+            history.append({"question": question.strip(), "answer": answer})
+            st.rerun()
+
+
+STEP_LABELS = {
+    "thinking": lambda e: f"🧠 Thinking (round {e['round']})",
+    "tool_call": lambda e: f"🔧 `{e['tool']}({', '.join(f'{k}={v!r}' for k, v in e['args'].items())})`",
+    "tool_result": lambda e: None,
+    "check": lambda e: "✅ Self-check passed" if e["ok"] else
+    f"⚠️ Self-check found {len(e['errors'])} problem(s)" + (", revising..." if e["revising"] else ""),
+    "fallback": lambda e: f"↩️ Falling back to retrieval-only answer ({e['reason']})",
+}
+
+
+def stream_question(question, cid):
+    """Ask via /question/stream and show each agent step as it happens. Returns the answer, or None on error."""
+    with st.status("Working on it...", expanded=True) as status:
+        try:
+            with requests.post(f"{API_URL}/question/stream", timeout=REQUEST_TIMEOUT, stream=True,
+                               json={"question": question, "conversation_id": cid}) as res:
+                if res.status_code != 200:
+                    status.update(label="Failed", state="error")
+                    st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
+                        "application/json") else res.text)
+                    return None
+                for line in res.iter_lines():
+                    if not line:
+                        continue
+                    event = json.loads(line)
+                    if event["type"] == "answer":
+                        status.update(label=f"Done: {len(event['steps'])} tool calls, "
+                                            f"self-check {event['verification'].get('status', 'skipped')}",
+                                      state="complete", expanded=False)
+                        return event["answer"]
+                    if event["type"] == "error":
+                        status.update(label="Failed", state="error")
+                        st.error(event["detail"])
+                        return None
+                    label = STEP_LABELS.get(event["type"], lambda e: None)(event)
+                    if label:
+                        st.markdown(label)
+        except (requests.RequestException, ValueError) as e:
+            status.update(label="Failed", state="error")
+            st.error(f"Request failed: {e}")
+            return None
+    st.error("The answer stream ended early.")
+    return None
 
 
 def render_findings(findings, analyzers):

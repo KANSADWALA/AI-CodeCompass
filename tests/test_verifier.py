@@ -148,3 +148,4 @@ def test_good_answer_is_not_revised(repo):
     a = agent([AIMessage(content="`helper` adds one.")])
     r = a.answer_question("q", repo)
     assert r["verification"]["status"] == "passed" and len(a.chat.calls) == 1
+

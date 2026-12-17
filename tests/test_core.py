@@ -204,6 +204,7 @@ def test_auto_runs_planned_steps(client):
     assert [r["status"] for r in body["metadata"]["step_results"]] == ["ok", "ok", "ok"]
     assert "## Summary" in body["result"] and "## Q&A:" in body["result"] and "top returns 1" in body["result"]
     assert body["steps"][0]["tool"] == "get_symbol"   # qa sources/steps still come back
+    assert body["metadata"]["memory"]["conversation_id"]   # follow-ups work after an auto run with a Q&A step
 
 
 def test_auto_two_questions_and_failing_step(client, monkeypatch):
@@ -267,7 +268,7 @@ def test_followups_remember_the_conversation(client):
     from api.main import agents
     seen = []
     orig = agents["qa"].answer_question
-    agents["qa"].answer_question = lambda q, repo, extra_context=None: seen.append(extra_context) or orig(q, repo)
+    agents["qa"].answer_question = lambda q, repo, extra_context=None, **kw: seen.append(extra_context) or orig(q, repo)
     try:
         first = client.post("/analyze", json={"task_type": "qa", "user_query": "what does top do?",
                                               "code_files": {"m.py": PY_SRC}, "label": "demo"}).json()
@@ -330,3 +331,29 @@ def test_memory_off_still_answers(client, monkeypatch):
     assert body["answer"].startswith("top returns 1") and body["conversation_id"] is None
     assert client.get("/repos").json()["memory_enabled"] is False
     assert client.get("/conversations/x").status_code == 404
+
+
+def test_question_stream_events(client):
+    import json as _json
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    with client.stream("POST", "/question/stream", json={"question": "what does top do?"}) as resp:
+        assert resp.status_code == 200
+        events = [_json.loads(line) for line in resp.iter_lines() if line]
+    types = [e["type"] for e in events]
+    assert types[0] == "thinking" and "tool_call" in types and "tool_result" in types and "check" in types
+    assert types[-1] == "answer" and types.count("answer") == 1
+    assert events[-1]["answer"].startswith("top returns 1") and events[-1]["conversation_id"]
+    call = next(e for e in events if e["type"] == "tool_call")
+    assert call["tool"] == "get_symbol" and call["args"] == {"name": "top"}
+
+
+def test_question_stream_errors(client, monkeypatch):
+    import json as _json
+    from api.main import agents
+    assert client.post("/question/stream", json={"question": "x"}).status_code == 400   # nothing analyzed
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    monkeypatch.setattr(agents["qa"], "answer_question",
+                        lambda *a, **k: (_ for _ in ()).throw(ConnectionError("ollama down")))
+    with client.stream("POST", "/question/stream", json={"question": "x"}) as resp:
+        events = [_json.loads(line) for line in resp.iter_lines() if line]
+    assert events == [{"type": "error", "detail": "Question answering failed: ollama down"}]

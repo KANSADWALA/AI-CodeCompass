@@ -173,6 +173,22 @@ Pick **auto** and describe what you want, e.g. *"Explain this repo and tell me w
 
 The plan is validated: unknown tasks and duplicates are dropped, and a `qa` step without a question gets the request itself. If the LLM returns no usable JSON, a keyword plan is used instead. Small models tend to under-plan, so tasks the request clearly names (fix, docs, overview, ...) are added if the LLM left them out. A failing step is reported and the others still run. The combined opening goes through the same self-check as Q&A answers, and it is dropped if it cites files or names that don't exist.
 
+## 📡 Live agent steps
+
+`POST /question/stream` answers like `/question` but sends one JSON object per line while the agent works: `thinking`, each `tool_call` with its arguments, `tool_result`, the self-check result (and whether it is revising), then one final `answer` (the full `/question` response) or `error`. In the UI, follow-up questions show these steps live. A disconnected client doesn't stop the agent (an LLM call can't be cancelled), and a broken listener never breaks the answer.
+
+## 📏 Evals
+
+`evals/qa_cases.json` holds questions about this repo with the files the answer should come from and the facts it must mention (each fact lists accepted spellings). Run them against a real model:
+
+```bash
+python evals/run_evals.py --model qwen2.5:3b          # or --limit 3, --repo <folder> --cases <file>
+```
+
+Each case reports pass/fail, missing facts, whether an expected file was read or cited, the self-check status, tool calls and time. The summary (pass rate, file-hit rate, fact recall, average time) and every answer are saved to `evals/results/` (gitignored), so you can compare models or prompt changes. The unit tests check the case file still points at real files, so the evals don't silently rot when code moves.
+
+Run more than once before trusting a difference: with `qwen2.5:3b` the same code scored 6/10 and then 5/10 on back-to-back runs. The evals also settled a design question. A nudge that sent back answers ending in "Let's check X..." looked helpful, but it scored 4/10 and 3/10 against 6/10 and 5/10 without it, so it was dropped.
+
 ## 🧠 Memory across sessions
 
 CodeCompass remembers in a local SQLite file (`data/codecompass.db`, gitignored; stdlib `sqlite3`, no extra dependency):
@@ -214,6 +230,7 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 | POST | `/analyze` | Analyze a GitHub URL, or files returned by an earlier call (`code_files`, `parsed_code`) |
 | POST | `/analyze-zip` | Analyze an uploaded zip (multipart form: `file`, `task_type`, `user_query`, ...) |
 | POST | `/question` | Ask a follow-up question about the repo indexed by the last `qa` run |
+| POST | `/question/stream` | Same as `/question`, streaming the agent's steps as NDJSON (`thinking`, `tool_call`, `tool_result`, `check`, then `answer` or `error`) |
 | GET | `/repos` | Remembered repos, newest first |
 | GET | `/conversations/{id}` | A Q&A conversation's history |
 | POST | `/fix` | Propose a patch for a finding or instruction (nothing is changed yet) |
