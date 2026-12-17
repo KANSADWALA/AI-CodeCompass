@@ -104,8 +104,8 @@ ollama pull llama3.1
 ```bash
 git clone https://github.com/KANSADWALA/AI-CodeCompass.git
 cd AI-CodeCompass
-python -m venv .venv
-# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+# Use any Python environment you like, e.g. an existing conda env (`conda activate <env>`)
+# or a new one: python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env    # optional: set GITHUB_TOKEN, OLLAMA_MODEL, ...
 ```
