@@ -7,11 +7,15 @@ helpful text instead of raising, so a bad call becomes feedback the agent can co
 import difflib
 import fnmatch
 import re
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional
 
 from langchain_core.tools import StructuredTool
 
+from core.file_store import FileStore
+
 MAX_TOOL_OUTPUT = 4000      # characters per tool result
+LINE_CACHE_FILES = 256      # files whose lines are kept split in memory
 MAX_READ_LINES = 150        # lines per read_file call
 MAX_LINE_CHARS = 200        # long lines (minified code) are cut in listings
 
@@ -37,14 +41,18 @@ class RepoIndex:
         self.vector_store = vector_store
         self.chunker = chunker
         self.detect_language = detect_language
-        self._lines: Dict[str, List[str]] = {}
+        self._lines: "OrderedDict[str, List[str]]" = OrderedDict()  # bounded: a big repo won't fit
 
     # ---------- helpers ----------
 
     def lines(self, path: str) -> List[str]:
-        if path not in self._lines:
-            self._lines[path] = self.code_files[path].splitlines()
-        return self._lines[path]
+        if path in self._lines:
+            self._lines.move_to_end(path)
+            return self._lines[path]
+        lines = self._lines[path] = self.code_files[path].splitlines()
+        if len(self._lines) > LINE_CACHE_FILES:
+            self._lines.popitem(last=False)
+        return lines
 
     def resolve_path(self, path: str) -> Optional[str]:
         """Accept './a/b.py', '/a/b.py', 'a\\b.py', or a unique file name / suffix."""
@@ -122,10 +130,12 @@ class RepoIndex:
         glob = (path_glob or "*").replace("\\", "/")
         max_results = max(1, min(max_results, 200))
         hits, total = [], 0
-        for path in sorted(self.code_files):
+        # One streaming pass (a FileStore yields in path order) instead of one read per file
+        files = self.code_files.items() if isinstance(self.code_files, FileStore) else sorted(self.code_files.items())
+        for path, content in files:
             if not (fnmatch.fnmatch(path, glob) or fnmatch.fnmatch(path, "*/" + glob)):
                 continue
-            for n, line in enumerate(self.lines(path), 1):
+            for n, line in enumerate(content.splitlines(), 1):
                 if rx.search(line):
                     total += 1
                     if len(hits) < max_results:
@@ -205,8 +215,9 @@ class RepoIndex:
                 for qual, _, path, info in self.symbols() if qual == name or qual.split(".")[-1] == short}
         rx = re.compile(rf"\b{re.escape(short)}\b")
         hits, total = [], 0
-        for path in sorted(self.code_files):
-            for n, line in enumerate(self.lines(path), 1):
+        files = self.code_files.items() if isinstance(self.code_files, FileStore) else sorted(self.code_files.items())
+        for path, content in files:
+            for n, line in enumerate(content.splitlines(), 1):
                 if rx.search(line):
                     total += 1
                     if len(hits) < max(1, min(max_results, 200)):

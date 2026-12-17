@@ -33,11 +33,14 @@ def test_folder_fetch_reports_reasons(tmp_path):
         CodeFetcherAgent().fetch_from_path(str(tmp_path / "nope"))
 
 
-def test_total_source_cap(tmp_path):
+def test_fetch_writes_to_disk_not_memory(tmp_path):
+    from core.file_store import FileStore
     for i in range(3):
         (tmp_path / f"f{i}.py").write_text("x = 1\n" * 100_000)   # ~600 KB each
-    with pytest.raises(ValueError, match="MAX_SOURCE_MB"):
-        CodeFetcherAgent(max_total_mb=1).fetch_from_path(str(tmp_path))
+    files, _ = CodeFetcherAgent().fetch_from_path(str(tmp_path))
+    assert isinstance(files, FileStore) and len(files) == 3 and files.size_bytes() > 1_500_000
+    assert files._cache == {}                                      # nothing read into memory yet
+    assert files["f1.py"].count("\n") == 100_000
 
 
 def test_zip_from_file_object(tmp_path):

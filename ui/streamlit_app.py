@@ -259,7 +259,9 @@ def render_fix_panel(findings):
             body = res.json()
             st.session_state.fix_applied = body
             last = st.session_state.get("last_result")
-            if isinstance(last, dict) and last.get("code_files"):  # re-runs reuse these files; keep the fix
+            if isinstance(last, dict) and body.get("repo_id"):  # re-runs use the fixed repo on the server
+                last.setdefault("metadata", {})["repo_id"] = body["repo_id"]
+            if isinstance(last, dict) and last.get("code_files"):  # small repos travel inline; keep the fix
                 last["code_files"][body["file"]] = body["new_content"]
                 (last.get("parsed_code") or {}).pop(body["file"], None)  # re-parsed on the next run
             st.rerun()
@@ -345,7 +347,8 @@ if selected == "Analyze Repo":
             st.stop()
 
         last = st.session_state.last_result
-        reuse = isinstance(last, dict) and last.get("code_files") and st.session_state.last_source == source
+        reuse = isinstance(last, dict) and st.session_state.last_source == source and (
+            (last.get("metadata") or {}).get("repo_id") or last.get("code_files"))
         options = {"task_type": task_type, "user_query": user_query.strip() if task_type in ("qa", "auto") else None,
                    "max_files": int(max_files) or None, "include_tests": include_tests}
 
@@ -353,9 +356,12 @@ if selected == "Analyze Repo":
             try:
                 if reuse:
                     st.info("🔁 Reusing the files from the previous analysis of this repo.")
+                    # By repo id: the files are already on the server (sending them back would mean the whole repo)
+                    rid = (last.get("metadata") or {}).get("repo_id")
+                    repo = {"repo_id": rid} if rid else {"code_files": last["code_files"],
+                                                         "parsed_code": last.get("parsed_code")}
                     res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT, json={
-                        **options, "code_files": last["code_files"], "parsed_code": last.get("parsed_code"),
-                        "label": repo_zip.name if source[0] == "zip" else source[1]})
+                        **options, **repo, "label": repo_zip.name if source[0] == "zip" else source[1]})
                 elif source[0] == "zip":
                     form = {k: str(v).lower() if isinstance(v, bool) else str(v)
                             for k, v in options.items() if v is not None}
@@ -399,7 +405,9 @@ elif selected == "Dashboard":
 
     metadata = last_result.get("metadata", {})
     statistics = last_result.get("statistics") or {}
-    code_files = last_result.get("code_files", {})
+    # Big repos stay on the server: the response carries line counts per file instead of the files
+    file_lines = metadata.get("file_lines") or {p: len(c.split("\n")) for p, c in
+                                                (last_result.get("code_files") or {}).items()}
     skipped_files = metadata.get("skipped_large_files", [])
     repo_info = metadata.get("repo_info", {})
     files_processed = last_result.get("files_processed", 0)
@@ -416,10 +424,9 @@ elif selected == "Dashboard":
     }
     language_stats = {}
     total_lines = 0
-    for file_path, content in code_files.items():
+    for file_path, lines in file_lines.items():
         language = lang_map.get(os.path.splitext(file_path)[1].lower(), 'Other')
         stats = language_stats.setdefault(language, {'files': 0, 'lines': 0})
-        lines = len(content.split('\n'))
         stats['files'] += 1
         stats['lines'] += lines
         total_lines += lines

@@ -357,3 +357,31 @@ def test_question_stream_errors(client, monkeypatch):
     with client.stream("POST", "/question/stream", json={"question": "x"}) as resp:
         events = [_json.loads(line) for line in resp.iter_lines() if line]
     assert events == [{"type": "error", "detail": "Question answering failed: ollama down"}]
+
+
+def test_big_repo_flow_stays_on_disk(client, monkeypatch):
+    """Zip -> files on disk; the response doesn't carry them; re-run and fix by repo id; restart keeps it."""
+    from api.main import agents, last_repo
+    from core.file_store import FileStore
+    body = client.post("/analyze-zip", data={"task_type": "summary"},
+                       files={"file": ("r.zip", make_zip({"r/m.py": PY_SRC, "r/u.py": "x = 1\n"}),
+                                       "application/zip")}).json()
+    assert body["success"] and body["code_files"] is None and body["parsed_code"] is None
+    rid = body["metadata"]["repo_id"]
+    assert body["metadata"]["file_lines"]["m.py"] >= len(PY_SRC.splitlines()) and isinstance(
+        last_repo["code_files"], FileStore)
+    again = client.post("/analyze", json={"task_type": "summary", "repo_id": rid}).json()
+    assert again["success"] and again["metadata"]["repo_id"] == rid and again["files_processed"] == 2
+    narrowed = client.post("/analyze", json={"task_type": "summary", "repo_id": rid, "max_files": 1}).json()
+    assert narrowed["files_processed"] == 1 and narrowed["metadata"]["repo_id"] != rid
+    client.post("/analyze", json={"task_type": "summary", "repo_id": rid})          # back to the whole repo
+    line = next(i for i, x in enumerate(PY_SRC.splitlines(), 1) if x.startswith("def top"))
+    monkeypatch.setattr(agents["fixer"].llm, "invoke", lambda p: "```python\ndef top():\n    return 2\n```")
+    prop = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 2"}).json()
+    applied = client.post(f"/fix/{prop['id']}/apply").json()
+    new_id = applied["repo_id"]
+    assert new_id != rid and "return 2" in last_repo["code_files"]["m.py"]
+    stored = agents["memory"].load_repo(new_id)
+    assert "return 2" in stored["code_files"]["m.py"] and "m.py" in stored["parsed_code"]
+    gone = client.post("/analyze", json={"task_type": "summary", "repo_id": "nope"}).json()
+    assert not gone["success"] and "analyze it again" in gone["result"]

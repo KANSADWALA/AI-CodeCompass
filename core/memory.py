@@ -8,7 +8,6 @@ What it buys:
 Everything stays on this machine (the code you analyze is stored in the file). Set CODECOMPASS_MEMORY=off to
 disable it. A broken or locked database disables memory instead of breaking the app.
 """
-import hashlib
 import json
 import logging
 import os
@@ -18,7 +17,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
+
+from core.file_store import FileStore, store_dir
+from core.file_store import repo_id as _repo_id
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +44,18 @@ CREATE INDEX IF NOT EXISTS runs_repo ON runs(repo_id, task_type, created);
 """
 
 
-def repo_id(code_files: Dict[str, str]) -> str:
-    """Same files -> same id, so re-analyzing a repo reuses its memory."""
-    h = hashlib.sha256()
-    for path in sorted(code_files):
-        h.update(path.encode("utf-8", "replace") + b"\0" + code_files[path].encode("utf-8", "replace") + b"\0")
-    return h.hexdigest()[:16]
+def repo_id(code_files: Mapping[str, str]) -> str:
+    """Same files -> same id, so re-analyzing a repo reuses its memory. A FileStore hashes itself, streaming."""
+    if isinstance(code_files, FileStore):
+        return code_files.repo_id
+    return _repo_id((p, code_files[p]) for p in sorted(code_files))
+
+
+def _remove_store(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:  # still open somewhere (Windows) or already gone: the next sweep gets it
+        pass
 
 
 def finding_key(f: Dict[str, Any]) -> str:
@@ -69,7 +77,10 @@ class MemoryStore:
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
             self._conn.executescript(SCHEMA)
+            if "store" not in {r[1] for r in self._conn.execute("PRAGMA table_info(repos)")}:
+                self._conn.execute("ALTER TABLE repos ADD COLUMN store TEXT")  # DBs made before file stores
             self._conn.commit()
+            self._sweep_stores()
         except sqlite3.Error as e:
             logger.error(f"Memory disabled: cannot open {self.path} ({e})")
             self.enabled = False
@@ -91,27 +102,46 @@ class MemoryStore:
 
     # ---------- repos ----------
 
-    def save_repo(self, code_files: Dict[str, str], parsed_code: Dict[str, Any], label: Optional[str] = None) -> str:
+    def save_repo(self, code_files: Mapping[str, str], parsed_code: Mapping[str, Any],
+                  label: Optional[str] = None) -> str:
+        """Remember a repo. A FileStore is referenced by its file (nothing is copied); a dict is stored inline."""
         rid = repo_id(code_files)
+        if isinstance(code_files, FileStore):
+            # A filtered view (max_files, no tests...) keeps its path list so it reloads as the same view
+            store, parsed = code_files.path, ""
+            files = "" if code_files.is_whole() else json.dumps(list(code_files))
+            old = self._exec("SELECT store FROM repos WHERE id=?", (rid,))
+        else:
+            store, files, parsed, old = None, json.dumps(code_files), json.dumps(dict(parsed_code)), []
         # MAX(...): Windows' clock ticks every ~15 ms, so keep "updated" strictly increasing or "latest" is a coin flip
-        self._exec("INSERT INTO repos(id, label, files, parsed, updated) "
-                   "VALUES (?,?,?,?, MAX(?, COALESCE((SELECT MAX(updated) FROM repos), 0) + 1e-6)) "
-                   "ON CONFLICT(id) DO UPDATE SET label=COALESCE(excluded.label, repos.label), "
-                   "parsed=excluded.parsed, updated=excluded.updated",
-                   (rid, label, json.dumps(code_files), json.dumps(parsed_code), time.time()))
+        self._exec("INSERT INTO repos(id, label, files, parsed, store, updated) "
+                   "VALUES (?,?,?,?,?, MAX(?, COALESCE((SELECT MAX(updated) FROM repos), 0) + 1e-6)) "
+                   "ON CONFLICT(id) DO UPDATE SET label=COALESCE(excluded.label, repos.label), files=excluded.files, "
+                   "parsed=excluded.parsed, store=excluded.store, updated=excluded.updated",
+                   (rid, label, files, parsed, store, time.time()))
+        if old and old[0][0] and old[0][0] != store:   # same repo analyzed again: the older copy is redundant
+            self._drop_store(old[0][0])
         self._prune()
         return rid
 
     def load_repo(self, rid: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """A repo by id, or the most recently analyzed one."""
-        rows = self._exec("SELECT id, label, files, parsed FROM repos WHERE id=?", (rid,)) if rid else \
-            self._exec("SELECT id, label, files, parsed FROM repos ORDER BY updated DESC LIMIT 1")
+        cols = "id, label, files, parsed, store"
+        rows = self._exec(f"SELECT {cols} FROM repos WHERE id=?", (rid,)) if rid else \
+            self._exec(f"SELECT {cols} FROM repos ORDER BY updated DESC LIMIT 1")
         if not rows:
             return None
-        rid, label, files, parsed = rows[0]
+        rid, label, files, parsed, store = rows[0]
         try:
+            if store:
+                if not Path(store).exists():
+                    logger.warning(f"Files of stored repo {rid} are gone ({store}); ignoring it")
+                    return None
+                fs = FileStore(store)
+                fs = fs.view(json.loads(files)) if files else fs
+                return {"repo_id": rid, "label": label, "code_files": fs, "parsed_code": fs.parsed}
             return {"repo_id": rid, "label": label, "code_files": json.loads(files), "parsed_code": json.loads(parsed)}
-        except ValueError:
+        except (ValueError, sqlite3.Error):
             logger.warning(f"Stored repo {rid} is corrupt; ignoring it")
             return None
 
@@ -122,18 +152,39 @@ class MemoryStore:
         return [{"repo_id": r[0], "label": r[1], "updated": r[2], "conversations": r[3]} for r in rows]
 
     def update_file(self, rid: str, path: str, content: str, parsed: Dict[str, Any]) -> Optional[str]:
-        """After an applied fix: store the new version as the current state; returns the new repo id."""
+        """After an applied fix: store the new version as the current state; returns the new repo id.
+
+        A disk-backed repo is edited in place (one row), not copied."""
         repo = self.load_repo(rid)
         if not repo:
             return None
-        repo["code_files"][path] = content
-        repo["parsed_code"].update(parsed)
-        new_id = self.save_repo(repo["code_files"], repo["parsed_code"], repo["label"])
+        files = repo["code_files"]
+        if isinstance(files, FileStore):
+            files.put(path, content, parsed.get(path))
+            new_id = files.repo_id
+            self.rekey(rid, new_id, files.path)
+        else:
+            files[path] = content
+            repo["parsed_code"].update(parsed)
+            new_id = self.save_repo(files, repo["parsed_code"], repo["label"])
         if new_id != rid:  # keep the conversations and run history with the edited repo
             self._exec("UPDATE conversations SET repo_id=? WHERE repo_id=?", (new_id, rid))
             self._exec("UPDATE runs SET repo_id=? WHERE repo_id=?", (new_id, rid))
             self._exec("DELETE FROM repos WHERE id=?", (rid,))
         return new_id
+
+    def rekey(self, rid: str, new_id: str, store_path: str) -> None:
+        """A disk-backed repo was edited in place: move its row, conversations and runs to the new id."""
+        if new_id == rid:
+            return
+        # The edit can make it identical to another remembered repo: this one wins
+        other = self._exec("SELECT store FROM repos WHERE id=?", (new_id,))
+        self._exec("DELETE FROM repos WHERE id=?", (new_id,))
+        if other and other[0][0] and other[0][0] != store_path:
+            self._drop_store(other[0][0])
+        self._exec("UPDATE repos SET id=? WHERE id=?", (new_id, rid))
+        self._exec("UPDATE conversations SET repo_id=? WHERE repo_id=?", (new_id, rid))
+        self._exec("UPDATE runs SET repo_id=? WHERE repo_id=?", (new_id, rid))
 
     def _prune(self):
         old = [r[0] for r in self._exec("SELECT id FROM repos ORDER BY updated DESC LIMIT -1 OFFSET ?", (MAX_REPOS,))]
@@ -142,7 +193,25 @@ class MemoryStore:
                        (rid,))
             self._exec("DELETE FROM conversations WHERE repo_id=?", (rid,))
             self._exec("DELETE FROM runs WHERE repo_id=?", (rid,))
+            store = self._exec("SELECT store FROM repos WHERE id=?", (rid,))
             self._exec("DELETE FROM repos WHERE id=?", (rid,))
+            if store and store[0][0]:
+                self._drop_store(store[0][0])
+
+    def _drop_store(self, path: str) -> None:
+        """Delete a store file unless another remembered repo (another view of it) still uses it."""
+        if not self._exec("SELECT 1 FROM repos WHERE store=? LIMIT 1", (path,)):
+            _remove_store(path)
+
+    def _sweep_stores(self, min_age_s: float = 3600):
+        """Delete store files no repo points to (failed runs, pruned repos whose file was still open)."""
+        if self.path == ":memory:":
+            return
+        live = {Path(r[0]).resolve() for r in self._conn.execute("SELECT store FROM repos WHERE store IS NOT NULL")}
+        folder = store_dir()
+        for f in folder.glob("*.sqlite") if folder.exists() else []:
+            if f.resolve() not in live and time.time() - f.stat().st_mtime >= min_age_s:
+                _remove_store(str(f))
 
     # ---------- conversations ----------
 

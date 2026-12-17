@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 from agents.code_fetcher import CodeFetcherAgent  # noqa: E402  (after load_dotenv so env vars apply)
+from core.file_store import FileStore  # noqa: E402
 from agents.doc_generator import DocumentationGenerator  # noqa: E402
 from agents.fixer_agent import FixerAgent, sha  # noqa: E402
 from agents.parser_agent import ParserAgent  # noqa: E402
@@ -89,6 +90,8 @@ class AnalyzeRequest(BaseModel):
     # Results of a previous call, sent back to skip fetching and parsing
     code_files: Optional[Dict[str, str]] = None
     parsed_code: Optional[Dict[str, Any]] = None
+    repo_id: Optional[str] = Field(None, max_length=64, description="Re-run on a remembered repo (from an "
+                                                                    "earlier response) instead of fetching it")
     label: Optional[str] = Field(None, max_length=300, description="Name to remember the repo by (default: URL)")
     conversation_id: Optional[str] = Field(None, max_length=64, description="qa: continue this conversation")
 
@@ -139,7 +142,8 @@ def last_repo_label(code_files: Dict[str, str]) -> Optional[str]:
         else None
 
 
-def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
+def _run_analysis(request: AnalyzeRequest, files: Optional[FileStore] = None) -> AnalyzeResponse:
+    """`files`: an already-fetched store (zip upload); kept out of the request model, which would copy it."""
     start = time.time()
     try:
         if workflow is None:
@@ -147,16 +151,24 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
         if request.repo_path and not request.code_files and not ALLOW_LOCAL_REPO_PATH:
             raise ValueError("repo_path is disabled; set ALLOW_LOCAL_REPO_PATH=true to allow local folders")
 
+        code_files, parsed_code = files or request.code_files or {}, request.parsed_code or {}
+        if request.repo_id and not code_files:
+            stored = dict(last_repo) if last_repo.get("repo_id") == request.repo_id else \
+                agents["memory"].load_repo(request.repo_id)
+            if not stored:
+                raise ValueError(f"Repo {request.repo_id} is no longer remembered; analyze it again")
+            code_files, parsed_code = stored["code_files"], stored["parsed_code"]
+            request.label = request.label or stored.get("label")
         result = workflow.run(CodeCompassState(
-            repo_url=request.repo_url,
-            repo_path=request.repo_path,
+            repo_url=None if code_files else request.repo_url,
+            repo_path=None if code_files else request.repo_path,
             task_type=request.task_type,
             user_query=request.user_query,
             max_files=request.max_files,
             include_tests=request.include_tests,
             file_extensions=request.file_extensions,
-            code_files=request.code_files or {},
-            parsed_code=request.parsed_code or {},
+            code_files=code_files,
+            parsed_code=parsed_code,
         ))
         output = {
             "summary": result.summary,
@@ -172,6 +184,7 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             last_repo.clear()
             last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code, repo_id=rid, label=label)
             proposals.clear()  # fixes proposed against the previous repo no longer apply
+        on_disk = isinstance(result.code_files, FileStore)
         remembered = {"repo_id": rid}
         if result.refactor_findings or result.analyzer_status:
             remembered["trend"] = memory.findings_trend(label, rid, result.refactor_findings)
@@ -198,12 +211,16 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
                 "step_results": [{k: v for k, v in r.items() if k != "output"} for r in result.step_results],
                 "repo_info": {"url": request.repo_url, "max_files": request.max_files,
                               "include_tests": request.include_tests},
+                "repo_id": rid,
+                # Lines per file (from the parser), so clients can show stats without the files themselves
+                "file_lines": {p: d.get("lines", 0) for p, d in result.parsed_code.items() if isinstance(d, dict)},
             },
             statistics=agents["parser"].get_file_statistics(result.parsed_code),
             processing_time=time.time() - start,
             files_processed=len(result.code_files),
-            code_files=result.code_files,
-            parsed_code=result.parsed_code,
+            # A disk-backed repo stays on the server (send repo_id back to re-run); small inline repos echo back
+            code_files=None if on_disk else result.code_files,
+            parsed_code=None if on_disk else result.parsed_code,
         )
     except HTTPException:
         raise
@@ -268,8 +285,8 @@ def analyze_zip(
         raise HTTPException(status_code=400, detail="No supported source files found in the zip")
     response = _run_analysis(AnalyzeRequest(
         task_type=task_type, user_query=user_query, max_files=max_files,
-        include_tests=include_tests, code_files=code_files, label=(file.filename or "upload.zip")[:300],
-    ))
+        include_tests=include_tests, label=(file.filename or "upload.zip")[:300],
+    ), files=code_files)
     response.metadata.setdefault("skipped_large_files", []).extend(skipped)
     return response
 
@@ -403,13 +420,21 @@ def apply_fix(proposal_id: str):
             proposals.pop(proposal_id)
             raise HTTPException(status_code=409, detail="The file changed since this fix was proposed; propose it again")
         proposals.pop(proposal_id)
-        code_files = {**last_repo["code_files"], proposal["file"]: proposal["new_content"]}
-        parsed = {**last_repo.get("parsed_code", {}),
-                  **agents["parser"].parse_files({proposal["file"]: proposal["new_content"]})}
-        new_id = agents["memory"].update_file(last_repo.get("repo_id"), proposal["file"], proposal["new_content"],
-                                              parsed) if last_repo.get("repo_id") else None
-        last_repo.update(code_files=code_files, parsed_code=parsed, repo_id=new_id or last_repo.get("repo_id"))
-    return {"applied": True, "file": proposal["file"], "patch": proposal["diff"],
+        reparsed = agents["parser"].parse_files({proposal["file"]: proposal["new_content"]})
+        store = last_repo["code_files"]
+        if isinstance(store, FileStore):  # edit the one row on disk, no copy of the repo
+            store.put(proposal["file"], proposal["new_content"], reparsed.get(proposal["file"]))
+            new_id = store.repo_id
+            if last_repo.get("repo_id"):
+                agents["memory"].rekey(last_repo["repo_id"], new_id, store.path)
+            last_repo.update(repo_id=new_id, parsed_code=store.parsed)
+        else:
+            code_files = {**store, proposal["file"]: proposal["new_content"]}
+            parsed = {**last_repo.get("parsed_code", {}), **reparsed}
+            new_id = agents["memory"].update_file(last_repo.get("repo_id"), proposal["file"],
+                                                  proposal["new_content"], parsed) if last_repo.get("repo_id") else None
+            last_repo.update(code_files=code_files, parsed_code=parsed, repo_id=new_id or last_repo.get("repo_id"))
+    return {"applied": True, "file": proposal["file"], "patch": proposal["diff"], "repo_id": last_repo.get("repo_id"),
             "new_content": proposal["new_content"],
             "note": "Applied to the analyzed copy. To change your files, run: git apply <patch file>"}
 

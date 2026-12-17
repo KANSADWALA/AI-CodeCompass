@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from core.file_store import FileStore
+
 logger = logging.getLogger(__name__)
 
 GIT_CLONE_TIMEOUT = int(os.getenv("GIT_CLONE_TIMEOUT", "600"))
@@ -25,8 +27,9 @@ SUPPORTED_EXTENSIONS = {
     '.xml', '.html', '.css', '.scss', '.less', '.md', '.txt'
 }
 
-# (files, skipped) where skipped is a list of {"path", "size_kb"} for files over the size limit
-FetchResult = Tuple[Dict[str, str], List[Dict]]
+# (files, skipped): files is an on-disk FileStore (a read-only path -> content mapping); skipped lists
+# {"path", "size_kb", "reason"} for files left out
+FetchResult = Tuple["FileStore", List[Dict]]
 
 
 # Lock files, minified bundles and generated code: large, machine-written, nothing to learn from.
@@ -61,13 +64,11 @@ def skip_reason(rel_path: str, text: Optional[str] = None) -> Optional[str]:
 
 class CodeFetcherAgent:
     def __init__(self, github_token: Optional[str] = None, max_file_kb: Optional[int] = None,
-                 max_download_mb: Optional[int] = None, max_total_mb: Optional[int] = None):
+                 max_download_mb: Optional[int] = None):
         self.github_token = github_token or os.getenv("GITHUB_TOKEN")
         self.max_file_bytes = (max_file_kb or int(os.getenv("MAX_FILE_KB", "5120"))) * 1024
         # Only for downloads/uploads that arrive as one zip; git clones skip big blobs instead
         self.max_download_bytes = (max_download_mb or int(os.getenv("MAX_UPLOAD_MB", "2048"))) * 1024 * 1024
-        # Source text held in memory (what the parser, index and agents work on)
-        self.max_total_bytes = (max_total_mb or int(os.getenv("MAX_SOURCE_MB", "1024"))) * 1024 * 1024
         self.supported_extensions = SUPPORTED_EXTENSIONS
 
     # ---------- public entry points ----------
@@ -217,8 +218,11 @@ class CodeFetcherAgent:
     # ---------- helpers ----------
 
     def _collect(self, entries: Iterable[Tuple[str, int, Callable[[], bytes]]]) -> FetchResult:
-        """Shared filter for every source: (path, size, read) -> kept files and skipped ones with a reason."""
-        files, skipped, total = {}, [], 0
+        """Shared filter for every source: (path, size, read) -> kept files and skipped ones with a reason.
+
+        Kept files are written straight to an on-disk FileStore as they are read, so the repo is never
+        held in memory all at once and its size is bounded by disk space, not RAM."""
+        store, skipped, batch = FileStore.create(), [], []
         for rel, size, read in entries:
             if not self._should_include_file(rel):
                 continue
@@ -236,12 +240,12 @@ class CodeFetcherAgent:
             if reason:
                 skipped.append({"path": rel, "size_kb": size // 1024, "reason": reason})
                 continue
-            total += size
-            if total > self.max_total_bytes:
-                raise ValueError(f"Source code exceeds {self.max_total_bytes // (1024 * 1024)} MB "
-                                 f"(set MAX_SOURCE_MB to raise it, or analyze a subfolder)")
-            files[rel] = text
-        return files, skipped
+            batch.append((rel, text))
+            if len(batch) >= 200:
+                store.add_many(batch)
+                batch = []
+        store.add_many(batch)
+        return store, skipped
 
     def _should_include_file(self, rel_path: str) -> bool:
         """Supported extension and not inside a hidden or vendored directory"""

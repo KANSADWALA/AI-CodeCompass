@@ -1,14 +1,17 @@
 import logging
 import time
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 
+from core.file_store import FileStore
 from core.repo_tools import RepoIndex
 from core.verifier import AnswerVerifier
 
 logger = logging.getLogger(__name__)
+
+PARSE_BATCH = 500   # files parsed per batch for disk-backed repos
 
 TaskType = Literal["summary", "qa", "docs", "refactor", "auto"]  # auto: planner picks the steps
 
@@ -25,9 +28,10 @@ class CodeCompassState(BaseModel):
     include_tests: bool = True
     file_extensions: Optional[List[str]] = None
 
-    # Data (code_files / parsed_code may be passed in to skip fetching / parsing)
-    code_files: Dict[str, str] = {}
-    parsed_code: Dict[str, Any] = {}
+    # Data (code_files / parsed_code may be passed in to skip fetching / parsing). Usually a FileStore
+    # (on disk, read on demand), typed Any so pydantic keeps it as is instead of copying it into a dict
+    code_files: Any = {}
+    parsed_code: Any = {}
     skipped_large_files: List[Dict[str, Any]] = []
 
     # Results
@@ -56,15 +60,18 @@ def is_test_path(path: str) -> bool:
             or ".test." in parts[-1] or ".spec." in parts[-1])
 
 
-def filter_files(code_files: Dict[str, str], file_extensions: Optional[List[str]],
-                 include_tests: bool, max_files: Optional[int]) -> Dict[str, str]:
-    """Apply the extension / test / max_files filters. Idempotent, so safe on already-filtered input."""
+def filter_files(code_files: Mapping[str, str], file_extensions: Optional[List[str]],
+                 include_tests: bool, max_files: Optional[int]) -> Mapping[str, str]:
+    """Apply the extension / test / max_files filters by path only (no file is read). Idempotent.
+
+    A FileStore comes back as a view of itself; a dict as a new dict."""
     exts = tuple(e.lower() if e.startswith(".") else "." + e.lower() for e in file_extensions or [])
-    kept = {
-        path: content for path, content in sorted(code_files.items())
-        if (not exts or path.lower().endswith(exts)) and (include_tests or not is_test_path(path))
-    }
-    return dict(list(kept.items())[:max_files]) if max_files else kept
+    kept = [path for path in sorted(code_files)
+            if (not exts or path.lower().endswith(exts)) and (include_tests or not is_test_path(path))]
+    kept = kept[:max_files] if max_files else kept
+    if isinstance(code_files, FileStore):
+        return code_files.view(kept)
+    return {path: code_files[path] for path in kept}
 
 
 class CodeCompassWorkflow:
@@ -112,6 +119,14 @@ class CodeCompassWorkflow:
         return {"code_files": files, "skipped_large_files": skipped, "messages": messages}
 
     def _parse_code_node(self, state: CodeCompassState) -> dict:
+        files = state.code_files
+        if isinstance(files, FileStore):
+            # Parse what isn't parsed yet, a batch at a time, and keep the results on disk with the files
+            todo = files.parsed.missing()
+            for i in range(0, len(todo), PARSE_BATCH):
+                batch = todo[i:i + PARSE_BATCH]
+                files.set_parsed(self.agents["parser"].parse_files({p: files[p] for p in batch}))
+            return {"parsed_code": files.parsed, "messages": state.messages + [f"Parsed {len(todo)} files"]}
         # Only parse files we don't already have results for
         parsed = {k: v for k, v in state.parsed_code.items() if k in state.code_files}
         missing = {k: v for k, v in state.code_files.items() if k not in parsed}
