@@ -82,3 +82,29 @@ def test_finding_key_ignores_numbers():
     a = {"tool": "radon", "rule": "CC-D", "file": "a.py", "line": 3, "message": "f has complexity 22 (line 3)"}
     assert finding_key(a) == finding_key(dict(a, line=9, message="f has complexity 23 (line 9)"))
     assert finding_key(a) != finding_key(dict(a, message="g has complexity 22 (line 3)"))
+
+
+def test_default_path_is_in_project(monkeypatch):
+    from core import memory
+    monkeypatch.delenv("CODECOMPASS_DB", raising=False)
+    monkeypatch.setenv("CODECOMPASS_MEMORY", "off")   # don't create the file
+    assert MemoryStore().path == str(memory.PROJECT_ROOT / "data" / "codecompass.db")
+
+
+def test_turn_order_with_same_timestamp(tmp_path, monkeypatch):
+    m = store(tmp_path)
+    cid = m.conversation(None, m.save_repo({"a.py": "x"}, {}))
+    monkeypatch.setattr("core.memory.time.time", lambda: 1000.0)
+    for i in range(3):
+        m.add_turn(cid, f"q{i}", f"a{i}", {})
+    assert [x["content"] for x in m.messages(cid)] == ["q0", "a0", "q1", "a1", "q2", "a2"]
+
+
+def test_pruned_repo_drops_its_conversations(tmp_path):
+    m = store(tmp_path)
+    first = m.save_repo({"0.py": "0"}, {})
+    cid = m.conversation(None, first)
+    m.add_turn(cid, "q", "a", {})
+    for i in range(1, MAX_REPOS + 1):
+        m.save_repo({f"{i}.py": str(i)}, {})
+    assert m.conversation_repo(cid) is None and m.messages(cid) == []

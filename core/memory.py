@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MAX_REPOS = 20                 # oldest repos (and their conversations/runs) are pruned beyond this
 MAX_RUNS_PER_REPO = 50
 HISTORY_TURNS = 3              # question/answer pairs sent back to the agent as context
@@ -58,7 +59,8 @@ def finding_key(f: Dict[str, Any]) -> str:
 class MemoryStore:
     def __init__(self, path: Optional[str] = None):
         self.enabled = os.getenv("CODECOMPASS_MEMORY", "on").lower() not in ("off", "0", "false", "no")
-        self.path = path or os.getenv("CODECOMPASS_DB", str(Path("data") / "codecompass.db"))
+        # Default next to the project, not the current directory, so every launch finds the same file
+        self.path = path or os.getenv("CODECOMPASS_DB") or str(PROJECT_ROOT / "data" / "codecompass.db")
         self._lock = threading.Lock()
         if not self.enabled:
             return
@@ -163,11 +165,11 @@ class MemoryStore:
         now = time.time()
         self._exec("INSERT INTO messages(conversation_id, role, content, meta, created) VALUES (?,?,?,?,?)",
                    [(conversation_id, "user", question, None, now),
-                    (conversation_id, "assistant", answer, json.dumps(meta), now + 1e-6)], many=True)
+                    (conversation_id, "assistant", answer, json.dumps(meta), now)], many=True)
 
     def messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         rows = self._exec("SELECT role, content, meta, created FROM messages WHERE conversation_id=? "
-                          "ORDER BY created", (conversation_id,))
+                          "ORDER BY rowid", (conversation_id,))
         return [{"role": r[0], "content": r[1], "meta": json.loads(r[2]) if r[2] else {}, "created": r[3]}
                 for r in rows]
 

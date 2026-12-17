@@ -316,3 +316,17 @@ def test_refactor_trend_between_runs(client):
         "metadata"]["memory"]["trend"]
     assert trend["fixed_count"] >= 1 and any("sys" in f["message"] for f in trend["fixed"])
     assert any(f["rule"] == "F821" for f in trend["new"])
+
+
+def test_memory_off_still_answers(client, monkeypatch):
+    from api.main import agents
+    from core.memory import MemoryStore
+    monkeypatch.setenv("CODECOMPASS_MEMORY", "off")
+    monkeypatch.setitem(agents, "memory", MemoryStore())
+    first = client.post("/analyze", json={"task_type": "qa", "user_query": "what does top do?",
+                                          "code_files": {"m.py": PY_SRC}}).json()
+    assert first["success"] and first["metadata"]["memory"]["conversation_id"] is None
+    body = client.post("/question", json={"question": "what does top do?", "conversation_id": "x"}).json()
+    assert body["answer"].startswith("top returns 1") and body["conversation_id"] is None
+    assert client.get("/repos").json()["memory_enabled"] is False
+    assert client.get("/conversations/x").status_code == 404
