@@ -1,525 +1,222 @@
-from typing import Dict, Any, List, Optional
-from langgraph.graph import StateGraph, END
-from langchain.schema import BaseMessage, HumanMessage, AIMessage
-from pydantic import BaseModel
 import logging
-from concurrent.futures import ThreadPoolExecutor
 import time
-from dataclasses import asdict
+from typing import Any, Dict, List, Literal, Mapping, Optional
 
-# Local imports
-from agents.parser_agent import ParseResult
+from langgraph.graph import END, StateGraph
+from pydantic import BaseModel
+
+from core.file_store import FileStore
+from core.repo_tools import RepoIndex
+from core.verifier import AnswerVerifier
 
 logger = logging.getLogger(__name__)
 
-class DevCopilotState(BaseModel):
-    """State for the DevCopilot workflow"""
+PARSE_BATCH = 500   # files parsed per batch for disk-backed repos
+
+TaskType = Literal["summary", "qa", "docs", "refactor", "auto"]  # auto: planner picks the steps
+
+
+class CodeCompassState(BaseModel):
+    """State flowing through the analysis workflow"""
     repo_url: Optional[str] = None
     repo_path: Optional[str] = None
     user_query: Optional[str] = None
-    task_type: str = "summary"  # summary, qa, docs, refactor
-    
-    # New smart filter fields
-    max_files: int = 100
+    task_type: TaskType = "summary"
+
+    # Filters
+    max_files: Optional[int] = None  # None = every file; a number caps it (for quick looks at huge repos)
     include_tests: bool = True
     file_extensions: Optional[List[str]] = None
-    max_file_size_kb: int = 5_000_000  # Updated: skip files > 5GB by default
-    skip_large_files: bool = True  # Skip files larger than max_file_size_kb
 
-    # Data flowing through the workflow
-    code_files: Dict[str, str] = {}
-    parsed_code: Dict[str, Any] = {}
-    embeddings_created: bool = False
-    skip_processing: bool = False
+    # Data (code_files / parsed_code may be passed in to skip fetching / parsing). Usually a FileStore
+    # (on disk, read on demand), typed Any so pydantic keeps it as is instead of copying it into a dict
+    code_files: Any = {}
+    parsed_code: Any = {}
+    skipped_large_files: List[Dict[str, Any]] = []
 
     # Results
     summary: Optional[str] = None
     documentation: Optional[str] = None
     qa_response: Optional[str] = None
+    qa_sources: List[Dict[str, Any]] = []
+    qa_steps: List[Dict[str, Any]] = []
+    qa_verification: Dict[str, Any] = {}
     refactor_suggestions: Optional[str] = None
-    
-    # Messages and context
-    messages: List[BaseMessage] = []
-    context: Dict[str, Any] = {}
-    
-    class Config:
-        arbitrary_types_allowed = True
+    refactor_findings: List[Dict[str, Any]] = []
+    analyzer_status: Dict[str, Any] = {}
+    plan: Dict[str, Any] = {}                 # auto: {"steps", "source", "note"?}
+    step_results: List[Dict[str, Any]] = []   # auto: one entry per executed step
+    final_answer: Optional[str] = None        # auto: combined answer
+    messages: List[str] = []
 
-class DevCopilotWorkflow:
+
+def is_test_path(path: str) -> bool:
+    """tests/foo.py, test_foo.py, foo_test.go, foo.test.js, foo.spec.ts ..."""
+    parts = path.replace("\\", "/").lower().split("/")
+    if any(p in ("test", "tests", "__tests__", "spec") for p in parts[:-1]):
+        return True
+    stem = parts[-1].split(".")[0]
+    return (stem.startswith("test_") or stem.endswith("_test")
+            or ".test." in parts[-1] or ".spec." in parts[-1])
+
+
+def filter_files(code_files: Mapping[str, str], file_extensions: Optional[List[str]],
+                 include_tests: bool, max_files: Optional[int]) -> Mapping[str, str]:
+    """Apply the extension / test / max_files filters by path only (no file is read). Idempotent.
+
+    A FileStore comes back as a view of itself; a dict as a new dict."""
+    exts = tuple(e.lower() if e.startswith(".") else "." + e.lower() for e in file_extensions or [])
+    kept = [path for path in sorted(code_files)
+            if (not exts or path.lower().endswith(exts)) and (include_tests or not is_test_path(path))]
+    kept = kept[:max_files] if max_files else kept
+    if isinstance(code_files, FileStore):
+        return code_files.view(kept)
+    return {path: code_files[path] for path in kept}
+
+
+class CodeCompassWorkflow:
     def __init__(self, agents_dict: Dict[str, Any]):
         self.agents = agents_dict
         self.graph = self._build_graph()
-    
-    def _build_graph(self) -> StateGraph:
-        """Build the LangGraph workflow"""
-        workflow = StateGraph(DevCopilotState)
-        
-        # Add nodes
+
+    def _build_graph(self):
+        workflow = StateGraph(CodeCompassState)
         workflow.add_node("fetch_code", self._fetch_code_node)
         workflow.add_node("parse_code", self._parse_code_node)
-        workflow.add_node("create_embeddings", self._create_embeddings_node)
-        workflow.add_node("route_task", self._route_task_node)
-        workflow.add_node("generate_summary", self._generate_summary_node)
-        workflow.add_node("answer_question", self._answer_question_node)
-        workflow.add_node("generate_docs", self._generate_docs_node)
-        workflow.add_node("suggest_refactors", self._suggest_refactors_node)
-        workflow.add_node("finalize_output", self._finalize_output_node)
-        
-        # Define the workflow
+        workflow.add_node("summary", self._generate_summary_node)
+        workflow.add_node("qa", self._answer_question_node)
+        workflow.add_node("docs", self._generate_docs_node)
+        workflow.add_node("refactor", self._suggest_refactors_node)
+        workflow.add_node("auto", self._plan_and_execute_node)
+
         workflow.set_entry_point("fetch_code")
         workflow.add_edge("fetch_code", "parse_code")
-        workflow.add_edge("parse_code", "create_embeddings")
-        workflow.add_edge("create_embeddings", "route_task")
-        
-        # Conditional routing based on task type
-        workflow.add_conditional_edges(
-            "route_task",
-            self._route_condition,
-            {
-                "summary": "generate_summary",
-                "qa": "answer_question", 
-                "docs": "generate_docs",
-                "refactor": "suggest_refactors"
-            }
-        )
-        
-        # All tasks converge to finalize
-        workflow.add_edge("generate_summary", "finalize_output")
-        workflow.add_edge("answer_question", "finalize_output")
-        workflow.add_edge("generate_docs", "finalize_output")
-        workflow.add_edge("suggest_refactors", "finalize_output")
-        workflow.add_edge("finalize_output", END)
-        
+        workflow.add_conditional_edges("parse_code", lambda s: s.task_type,
+                                       {t: t for t in ("summary", "qa", "docs", "refactor", "auto")})
+        for task in ("summary", "qa", "docs", "refactor", "auto"):
+            workflow.add_edge(task, END)
         return workflow.compile()
-    
-    def _fetch_code_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Fetch code and process in filtered, chunked batches using max_files per chunk"""
-        try:
-            # Skip fetching if already done
-            if state.context.get("skip_fetch", False):
-                return state
-            
-            if state.repo_url:
-                raw_files = self.agents["code_fetcher"].fetch_from_url(state.repo_url)
-                logger.info(f"DEBUG: Raw files count: {len(raw_files)}")  # ADD THIS
-                logger.info(f"DEBUG: First 3 files: {list(raw_files.keys())[:3]}")  # ADD THIS
-            elif state.repo_path:
-                raw_files = self.agents["code_fetcher"].fetch_from_path(state.repo_path)
-            else:
-                raise ValueError("No repository URL or path provided")
-            
-            # ADD THIS LINE HERE:
-            logger.info(f"Fetched {len(raw_files)} raw files: {list(raw_files.keys())[:5]}...")  # ADD THIS LINE HERE
-            
-            state.context["skipped_large_files"] = []
 
-            def split_large_file(path, content, max_kb=5120):
-                max_bytes = max_kb * 1024
-                content_bytes = content.encode("utf-8")
-                for i in range(0, len(content_bytes), max_bytes):
-                    chunk = content_bytes[i:i + max_bytes].decode("utf-8", errors="ignore")
-                    yield f"{path}#chunk{i // max_bytes + 1}", chunk
+    def _fetch_code_node(self, state: CodeCompassState) -> dict:
+        messages = list(state.messages)
+        skipped = list(state.skipped_large_files)
+        if state.code_files:
+            raw_files = state.code_files
+            messages.append(f"Received {len(raw_files)} files")
+        elif state.repo_url:
+            raw_files, skipped = self.agents["code_fetcher"].fetch_from_url(state.repo_url)
+        elif state.repo_path:
+            raw_files, skipped = self.agents["code_fetcher"].fetch_from_path(state.repo_path)
+        else:
+            raise ValueError("No repository URL, path or files provided")
 
-            
-            def is_valid(path, content):
-                if state.file_extensions and not any(path.endswith(ext) for ext in state.file_extensions):
-                    return False
-                if not state.include_tests and ("test" in path.lower() or path.lower().startswith("test_")):
-                    return False
-                size_kb = len(content.encode("utf-8")) // 1024
-                if size_kb > 1_000_000:
-                    state.messages.append(AIMessage(content=f"⚠️ Warning: {path} is >1GB ({size_kb:,} KB)"))
-                if size_kb > state.max_file_size_kb:
-                    if state.skip_large_files:
-                        state.context["skipped_large_files"].append({"path": path, "size_kb": size_kb})
-                        return False
-                    else:
-                        return "split"
-                return True
+        files = filter_files(raw_files, state.file_extensions, state.include_tests, state.max_files)
+        if not files:
+            raise ValueError("No supported source files found after filtering")
+        messages.append(f"Using {len(files)} of {len(raw_files)} files"
+                        + (f" (max_files={state.max_files})" if state.max_files and len(files) == state.max_files
+                           < len(raw_files) else ""))
+        return {"code_files": files, "skipped_large_files": skipped, "messages": messages}
 
-            # Apply filtering and chunking
-            filtered = []
-            for path, content in raw_files.items():
-                result = is_valid(path, content)
-                logger.debug(f"Filtering: {path} → {result}")
-                if result is True:
-                    filtered.append((path, content))
-                elif result == "split":
-                    for split_path, split_chunk in split_large_file(path, content):
-                        filtered.append((split_path, split_chunk))
+    def _parse_code_node(self, state: CodeCompassState) -> dict:
+        files = state.code_files
+        if isinstance(files, FileStore):
+            # Parse what isn't parsed yet, a batch at a time, and keep the results on disk with the files
+            todo = files.parsed.missing()
+            for i in range(0, len(todo), PARSE_BATCH):
+                batch = todo[i:i + PARSE_BATCH]
+                files.set_parsed(self.agents["parser"].parse_files({p: files[p] for p in batch}))
+            return {"parsed_code": files.parsed, "messages": state.messages + [f"Parsed {len(todo)} files"]}
+        # Only parse files we don't already have results for
+        parsed = {k: v for k, v in state.parsed_code.items() if k in state.code_files}
+        missing = {k: v for k, v in state.code_files.items() if k not in parsed}
+        if missing:
+            parsed.update(self.agents["parser"].parse_files(missing))
+        return {"parsed_code": parsed, "messages": state.messages + [f"Parsed {len(missing)} files"]}
 
-            total = len(filtered)
+    def _generate_summary_node(self, state: CodeCompassState) -> dict:
+        summary = self.agents["summary"].generate_summary(state.code_files, state.parsed_code)
+        return {"summary": summary, "messages": state.messages + ["Summary generated"]}
 
-            # auto-adjust max_files for large repos
-            if total > 1000:
-                old = state.max_files
-                state.max_files = min(state.max_files, 50)
-                state.messages.append(AIMessage(content=f"⚙️ Auto-adjusted max_files from {old} to {state.max_files} due to large repo"))
+    def _answer_question_node(self, state: CodeCompassState, extra_context: Optional[str] = None) -> dict:
+        if not state.user_query:
+            return {"qa_response": "Please enter a question.", "messages": state.messages}
+        result = self.agents["qa"].answer_question(state.user_query, self.repo_index(state), extra_context)
+        tools_used = sorted({step["tool"] for step in result["steps"]})
+        check = result.get("verification", {})
+        return {"qa_response": result["answer"], "qa_sources": result["sources"], "qa_steps": result["steps"],
+                "qa_verification": check,
+                "messages": state.messages + [f"Question answered ({result['mode']}, {len(result['steps'])} tool "
+                                              f"calls{': ' + ', '.join(tools_used) if tools_used else ''}; "
+                                              f"self-check {check.get('status', 'skipped')})"]}
 
-            chunk_size = state.max_files
-            chunks = [filtered[i:i + chunk_size] for i in range(0, total, chunk_size)]
+    def repo_index(self, state: CodeCompassState) -> RepoIndex:
+        return RepoIndex(state.code_files, state.parsed_code, vector_store=self.agents["vector_store"],
+                         chunker=self.agents["embedding_processor"],
+                         detect_language=self.agents["parser"].detect_language)
 
-            state.messages.append(AIMessage(content=f"Processing {total} files in {len(chunks)} chunks of {chunk_size}"))
-            logger.info(f"Filtered {total} files into {len(chunks)} chunks")
-            logger.info(f"✅ Final usable files: {len(filtered)} / Raw files: {len(raw_files)}")
+    def _generate_docs_node(self, state: CodeCompassState) -> dict:
+        docs = self.agents["doc_generator"].generate_documentation(state.code_files, state.parsed_code)
+        return {"documentation": docs, "messages": state.messages + ["Documentation generated"]}
 
-            chunk_metrics = []
-            def process_chunk(index, chunk):
-                start = time.time()
-                batch = {k: v for k, v in chunk}
-                duration = round(time.time() - start, 3)
-                return index, batch, duration
+    def _suggest_refactors_node(self, state: CodeCompassState) -> dict:
+        result = self.agents["refactor"].analyze_code(state.code_files, state.parsed_code)
+        ran = [name for name, info in result["tools"].items() if info["status"] == "ok"]
+        return {"refactor_suggestions": result["report"], "refactor_findings": result["findings"],
+                "analyzer_status": result["tools"],
+                "messages": state.messages + [f"Refactor report generated from {len(result['findings'])} analyzer "
+                                              f"findings ({', '.join(ran) or 'no analyzers ran'})"]}
 
-            final_code_files = {}
+    def _plan_and_execute_node(self, state: CodeCompassState) -> dict:
+        """Supervisor: plan the steps, run each sub-agent in order, then merge the results."""
+        request = (state.user_query or "").strip()
+        plan = self.agents["planner"].plan(request, list(state.code_files))
+        messages = state.messages + [f"Plan ({plan['source']}): " + " -> ".join(s["task"] for s in plan["steps"])]
+        state = state.model_copy(update={"messages": messages, "plan": plan})
+        runners = {"summary": (self._generate_summary_node, "summary"),
+                   "docs": (self._generate_docs_node, "documentation"),
+                   "refactor": (self._suggest_refactors_node, "refactor_suggestions")}
+        results, sources, tool_steps = [], [], []
+        for step in plan["steps"]:
+            started = time.time()
+            try:
+                if step["task"] == "qa":
+                    update = self._answer_question_node(state.model_copy(update={"user_query": step["question"]}),
+                                                        extra_context=_context_from(results))
+                    output = update.get("qa_response") or ""
+                else:
+                    node, field = runners[step["task"]]
+                    update = node(state)
+                    output = update.get(field) or ""
+                failed = not output.strip() or output.lstrip().startswith(("Error", "⚠️"))
+                status = "error" if failed else "ok"
+            except Exception as e:  # noqa: BLE001 - one failing step must not lose the others' results
+                logger.exception(f"Plan step {step['task']} failed")
+                update, output, status = {"messages": state.messages + [f"{step['task']} failed: {e}"]}, \
+                    f"This step failed: {e}", "error"
+            state = state.model_copy(update=update)  # keep the step's sources / findings for the response
+            if step["task"] == "qa":  # several qa steps: keep every step's sources and tool calls
+                sources += [s for s in update.get("qa_sources", []) if s not in sources]
+                tool_steps += update.get("qa_steps", [])
+            results.append({**step, "output": output, "status": status, "seconds": round(time.time() - started, 1),
+                            **({"verification": update.get("qa_verification", {})} if step["task"] == "qa" else {})})
 
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = [pool.submit(process_chunk, idx, chunk) for idx, chunk in enumerate(chunks)]
-                for future in futures:
-                    idx, result, duration = future.result()
-                    final_code_files.update(result)
-                    state.messages.append(AIMessage(content=f"✅ Chunk {idx + 1}/{len(chunks)} ({len(result)} files) in {duration}s"))
-                    chunk_metrics.append({"chunk": idx+1, "files": len(result), "duration_s": duration})
+        verifier = AnswerVerifier(self.repo_index(state))
+        final = self.agents["planner"].synthesize(request, results, check=lambda t: verifier.verify(t)["errors"])
+        ok = sum(r["status"] == "ok" for r in results)
+        return {**state.model_dump(include={"qa_verification", "refactor_findings", "analyzer_status", "summary",
+                                            "documentation", "refactor_suggestions", "qa_response"}),
+                "qa_sources": sources, "qa_steps": tool_steps,
+                "plan": plan, "step_results": results, "final_answer": final,
+                "messages": state.messages + [f"Ran {len(results)} planned steps ({ok} succeeded)"]}
 
-            state.code_files = final_code_files
-            state.context["chunk_metrics"] = chunk_metrics
-
-        except Exception as e:
-            logger.error(f"Error in fetch_code_node: {e}")
-            state.messages.append(AIMessage(content=f"Error fetching code: {e}"))
-
-        return state
-    
-    
-    def _parse_code_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Parse the fetched code"""
-        try:
-            # Skip parsing if already done
-            if state.context.get("skip_parse", False):
-                return state
-            
-            parsed_code = self.agents["parser"].parse_files(state.code_files)
-            state.parsed_code = parsed_code
-            state.messages.append(AIMessage(content="Code parsed successfully"))
-            
-        except Exception as e:
-            logger.error(f"Error in parse_code_node: {e}")
-            state.messages.append(AIMessage(content=f"Error parsing code: {e}"))
-        
-        return state
-    
-    def _create_embeddings_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Create embeddings for the code"""
-        try:
-            # Skip embeddings if already done
-            if state.context.get("skip_embeddings", False):
-                return state
-            
-            # Create embeddings using the vector store
-            documents = []
-            for file_path, content in state.code_files.items():
-                file_docs = self.agents["embedding_processor"].create_code_chunks(
-                    content, file_path, self._detect_language(file_path)
-                )
-                documents.extend(file_docs)
-            
-            if documents:
-                self.agents["vector_store"].add_documents(documents)
-                state.embeddings_created = True
-                state.messages.append(AIMessage(content=f"Created embeddings for {len(documents)} chunks"))
-            
-        except Exception as e:
-            logger.error(f"Error in create_embeddings_node: {e}")
-            state.messages.append(AIMessage(content=f"Error creating embeddings: {e}"))
-        
-        return state
-    
-    def _route_task_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Route to appropriate task based on user input"""
-        # This is just a routing node, actual routing happens in conditional edges
-        state.messages.append(AIMessage(content=f"Routing to {state.task_type} task"))
-        return state
-    
-    def _route_condition(self, state: DevCopilotState) -> str:
-        """Determine which task to execute"""
-        return state.task_type
-    
-    def _normalize_parsed_code(self, parsed_code: Dict[str, Any]) -> Dict[str, Any]:
-        """Normalize parsed code to consistent dictionary format"""
-        normalized = {}
-        for k, v in parsed_code.items():
-            if isinstance(v, ParseResult):
-                normalized[k] = asdict(v)
-            elif hasattr(v, '__dict__'):  # Handle other object types
-                normalized[k] = {
-                    "language": getattr(v, 'language', 'unknown'),
-                    "functions": getattr(v, 'functions', []),
-                    "classes": getattr(v, 'classes', []),
-                    "lines": getattr(v, 'lines', 0),
-                    "size": getattr(v, 'size', 0),
-                    "imports": getattr(v, 'imports', []),
-                    "variables": getattr(v, 'variables', []),
-                    "exports": getattr(v, 'exports', []),
-                    "error": getattr(v, 'error', None),
-                    "tree_sitter_used": getattr(v, 'tree_sitter_used', False)
-                }
-            elif isinstance(v, dict):
-                # Ensure dict has all required keys
-                normalized[k] = {
-                    "language": v.get("language", "unknown"),
-                    "functions": v.get("functions", []),
-                    "classes": v.get("classes", []),
-                    "lines": v.get("lines", 0),
-                    "size": v.get("size", 0),
-                    "imports": v.get("imports", []),
-                    "variables": v.get("variables", []),
-                    "exports": v.get("exports", []),
-                    "error": v.get("error"),
-                    "tree_sitter_used": v.get("tree_sitter_used", False)
-                }
-            else:
-                # Fallback for unknown types
-                normalized[k] = {
-                    "language": "unknown",
-                    "functions": [],
-                    "classes": [],
-                    "lines": 0,
-                    "size": 0,
-                    "imports": [],
-                    "variables": [],
-                    "exports": [],
-                    "error": None,
-                    "tree_sitter_used": False
-                }
-        return normalized
-        
-    def _generate_summary_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Generate code summary"""
-        try:
-            # DEBUG: Check the structure of parsed_code
-            logger.info(f"DEBUG: parsed_code keys: {list(state.parsed_code.keys())[:3]}")
-            for k, v in list(state.parsed_code.items())[:2]:
-                logger.info(f"DEBUG: {k} -> type: {type(v)}, hasattr lines: {hasattr(v, 'lines')}")
-                if isinstance(v, dict):
-                    logger.info(f"DEBUG: dict keys: {list(v.keys())}")
-                    
-            # Simple pass-through - let the summary agent handle normalization
-            summary = self.agents["summary"].generate_summary(
-                state.code_files, state.parsed_code
-            )
-            state.summary = summary
-            state.messages.append(AIMessage(content="Summary generated"))
-            
-        except Exception as e:
-            logger.error(f"Error in generate_summary_node: {e}")
-            state.messages.append(AIMessage(content=f"Error generating summary: {e}"))
-        
-        return state
-    
-    def _answer_question_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Answer user question"""
-        try:
-            if state.user_query and state.embeddings_created:
-                response = self.agents["qa"].answer_question(
-                    state.user_query, self.agents["vector_store"]
-                )
-                state.qa_response = response
-                state.messages.append(AIMessage(content="Question answered"))
-            else:
-                state.messages.append(AIMessage(content="No question provided or embeddings not ready"))
-                
-        except Exception as e:
-            logger.error(f"Error in answer_question_node: {e}")
-            state.messages.append(AIMessage(content=f"Error answering question: {e}"))
-        
-        return state
-    
-    def _generate_docs_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Generate documentation"""
-        try:
-            docs = self.agents["doc_generator"].generate_documentation(
-                state.code_files, state.parsed_code
-            )
-            state.documentation = docs
-            state.messages.append(AIMessage(content="Documentation generated"))
-            
-        except Exception as e:
-            logger.error(f"Error in generate_docs_node: {e}")
-            state.messages.append(AIMessage(content=f"Error generating docs: {e}"))
-        
-        return state
-    
-    def _suggest_refactors_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Suggest refactoring improvements"""
-        try:
-            suggestions = self.agents["refactor"].analyze_code(
-                state.code_files, state.parsed_code
-            )
-            state.refactor_suggestions = suggestions
-            state.messages.append(AIMessage(content="Refactor suggestions generated"))
-            
-        except Exception as e:
-            logger.error(f"Error in suggest_refactors_node: {e}")
-            state.messages.append(AIMessage(content=f"Error generating refactor suggestions: {e}"))
-        
-        return state
-    
-    def _finalize_output_node(self, state: DevCopilotState) -> DevCopilotState:
-        """Finalize and format the output"""
-        state.messages.append(AIMessage(content="Workflow completed successfully"))
-        return state
-    
-    def _detect_language(self, file_path: str) -> str:
-        """Detect programming language from file extension"""
-        extension = file_path.split('.')[-1].lower()
-        language_map = {
-            'py': 'python',
-            'js': 'javascript', 
-            'ts': 'typescript',
-            'jsx': 'javascript',
-            'tsx': 'typescript',
-            'java': 'java',
-            'cpp': 'cpp',
-            'c': 'c',
-            'go': 'go',
-            'rs': 'rust',
-            'php': 'php',
-            'rb': 'ruby'
-        }
-        return language_map.get(extension, 'text')
-    
-    def run(self, initial_state: DevCopilotState) -> DevCopilotState:
-        """Run the complete workflow with caching support"""
-        try:
-            # If embeddings already created, skip fetch/parse/embed steps
-            if initial_state.embeddings_created:
-                logger.info(f"🔁 Reusing cached code and parsed data for task: {initial_state.task_type}")
-                initial_state.messages.append(AIMessage(content="🔁 Reusing cached embeddings"))
-                initial_state.messages.append(AIMessage(content=f"Routing to {initial_state.task_type} task"))
-                
-                # Ensure vector store is populated with cached embeddings
-                if hasattr(self.agents, 'vector_store') and self.agents['vector_store']:
-                    try:
-                        vector_store = self.agents['vector_store']
-
-                        # Check if vector store has embeddings
-                        if initial_state.code_files:
-                            parsed_dict = {
-                                k: vector_store._normalize_parsed_info(v)
-                                for k, v in initial_state.parsed_code.items()
-                            }
-                            if not vector_store.has_embeddings() or not getattr(vector_store, "documents", []):
-                                logger.info("🔄 Re-populating vector store from cached data")
-                                vector_store.load_cached_embeddings(initial_state.code_files, parsed_dict)
-                            else:
-                                logger.info(f"✅ Vector store already has {len(vector_store.documents)} documents")
-
-                        else:
-                            logger.info(f"✅ Vector store already has {len(vector_store.documents)} documents")
-                    except Exception as e:
-                        logger.warning(f"⚠️ Could not restore vector store: {e}")
-                
-                # Create a modified state that skips early stages
-                cached_state = initial_state.copy()
-                cached_state.context["skip_fetch"] = True
-                cached_state.context["skip_parse"] = True  
-                cached_state.context["skip_embeddings"] = True
-
-                # ✅ Normalize parsed_code dict before passing to LangGraph again
-                cached_state.parsed_code = {
-                    k: self.agents["vector_store"]._normalize_parsed_info(v)
-                    for k, v in cached_state.parsed_code.items()
-                }
-
-                result = self.graph.invoke(cached_state)
-                #result = self.graph.invoke(initial_state, start_at="route_task")
-                
-                # Normalize return type (same as full pipeline)
-                if isinstance(result, dict):
-                    logger.warning("⚠️ LangGraph returned dict, converting to DevCopilotState")
-                    result = DevCopilotState(**result)
-                elif not isinstance(result, DevCopilotState):
-                    raise ValueError("Unexpected return type from LangGraph workflow")
-                
-                return result
-
-            # Else run full pipeline
-            final_state = self.graph.invoke(initial_state)
-
-            # Normalize return type
-            if isinstance(final_state, dict):
-                logger.warning("⚠️ LangGraph returned dict, converting to DevCopilotState")
-                final_state = DevCopilotState(**final_state)
-            elif not isinstance(final_state, DevCopilotState):
-                raise ValueError("Unexpected return type from LangGraph workflow")
-
-            return final_state
-
-        except Exception as e:
-            logger.error(f"❌ Error running workflow: {e}")
-            raise
+    def run(self, initial_state: CodeCompassState) -> CodeCompassState:
+        result = self.graph.invoke(initial_state)
+        return CodeCompassState(**result) if isinstance(result, dict) else result
 
 
-
-
-
-# # Great follow-up.
-
-# Let’s break it down — here's **what the filtering logic does** in your updated workflow:
-
-# ---
-
-# ### ✅ 1. `max_files: int`
-
-# **Purpose:**
-# ⏱️ **Limit the total number of files** that DevCopilot will process (parse, embed, analyze).
-# This is useful to:
-
-# * Prevent overload on huge repos (e.g. 10k+ files)
-# * Improve response time and memory usage
-
-# **Example:**
-# If a repo has 350 files and `max_files=100`, only the **first 100** valid files will be used.
-
-# ---
-
-# ### ✅ 2. `file_extensions: Optional[List[str]]`
-
-# **Purpose:**
-# 📂 **Only include files with specific extensions**, such as `.py`, `.ts`, `.java`, etc.
-# Avoids wasting compute on files like:
-
-# * `.md`, `.txt`, `.lock`, `.csv`, `.yml`, etc.
-
-# **Example:**
-# If `file_extensions = [".py", ".js"]`, then `.cpp`, `.java`, `.html` will be excluded.
-
-# ---
-
-# ### ✅ 3. `include_tests: bool`
-
-# **Purpose:**
-# 🧪 **Exclude test files** if not relevant to the task.
-# It filters out files named like:
-
-# * `test_something.py`
-# * `something_test.js`
-# * Any file path containing `"test"`
-
-# **Use Case:**
-# In summaries, docs, or refactor tasks, test files might add noise or irrelevant complexity.
-
-# ---
-
-# ### ✅ Combined Result
-
-# These filters are applied **before parsing or embedding**, which means:
-
-# * ✅ Less RAM and CPU usage
-# * ✅ Faster results
-# * ✅ Cleaner summaries or answers
-# * ✅ Scalable to large codebases
-
-# ---
-
-# **a.** Want to show the count of skipped vs. included files in the UI dashboard?
-# **b.** Want more advanced filters like “exclude files larger than X KB” or “only include top-level modules”?
+def _context_from(results: List[Dict[str, Any]]) -> Optional[str]:
+    """Short notes from earlier plan steps, so a later question can build on them."""
+    notes = [f"[{r['task']} step]\n{r['output'][:1500]}" for r in results if r["status"] == "ok"]
+    return "Results from earlier analysis steps (verify against the code before relying on them):\n\n" + \
+        "\n\n".join(notes) if notes else None

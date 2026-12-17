@@ -1,20 +1,15 @@
-from typing import Dict, Any, List
-from langchain_community.llms import Ollama
-import requests
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema import HumanMessage, SystemMessage
 import logging
+from typing import Any, Dict, Optional
 
-# Local imports
-from agents.parser_agent import ParseResult
+from core.llm import make_llm
+from core.ranking import folder_overview, more, ranked_files, top, top_dependencies
 
 logger = logging.getLogger(__name__)
 
 class SummaryAgent:
-    def __init__(self, model_name: str = "llama2"):
-        # Updated to use Ollama instead of ChatOpenAI
-        self.llm = Ollama(model=model_name, temperature=0.1)
-        
+    def __init__(self, model_name: Optional[str] = None):
+        self.llm = make_llm(model_name)
+
     def generate_summary(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> str:
         """Generate a comprehensive summary of the codebase"""
         try:
@@ -24,7 +19,6 @@ class SummaryAgent:
             # Create summary prompt
             prompt = self._create_summary_prompt(analysis)
             
-            # Generate summary - Updated for Ollama (single string input)
             full_prompt = f"""You are an expert code analyst. Provide clear, concise summaries of codebases.
 
                           {prompt}"""
@@ -43,8 +37,6 @@ class SummaryAgent:
         
     def _analyze_codebase_structure(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> Dict[str, Any]:
         """Analyze the structure and content of the codebase"""
-        logger.info(f"DEBUG: Analyzing {len(code_files)} code files, {len(parsed_data)} parsed")
-
         analysis = {
             "total_files": len(code_files),
             "languages": {},
@@ -58,25 +50,12 @@ class SummaryAgent:
 
         skipped_files = []
 
-        for file_path, data in parsed_data.items():
-            # Check if data is a valid type
-            if not isinstance(data, (dict, ParseResult)):
-                logger.warning(f"⚠️ Invalid type in parsed_data: {file_path} → {type(data)}")
-            
-            # Handle ParseResult objects
-            if isinstance(data, ParseResult):
-                if data.error:
-                    skipped_files.append((file_path, f"Parse error: {data.error}"))
-                    continue
-                data = vars(data)
-
-            if isinstance(data, dict):
-                if data.get("error"):
-                    skipped_files.append((file_path, f"Parse error: {data['error']}"))
-                    continue
-                data_dict = data
-            else:
-                skipped_files.append((file_path, f"Invalid data type: {type(data)}"))
+        for file_path, data_dict in parsed_data.items():
+            if not isinstance(data_dict, dict):
+                skipped_files.append((file_path, f"Invalid data type: {type(data_dict)}"))
+                continue
+            if data_dict.get("error"):
+                skipped_files.append((file_path, f"Parse error: {data_dict['error']}"))
                 continue
 
             lang = data_dict.get("language", "unknown")
@@ -95,13 +74,15 @@ class SummaryAgent:
                 if imp.get("module"):
                     analysis["dependencies"].add(imp["module"])
 
-        logger.info(f"✅ Parsed successfully: {analysis['total_files'] - len(skipped_files)} files")
         if skipped_files:
-            logger.warning(f"⚠️ Skipped {len(skipped_files)} files due to errors or invalid format")
+            logger.warning(f"Skipped {len(skipped_files)} files due to parse errors")
             for fp, reason in skipped_files[:5]:
                 logger.warning(f" - {fp}: {reason}")
 
-        analysis["dependencies"] = list(analysis["dependencies"])
+        analysis["dependencies"] = top_dependencies(parsed_data)  # most-imported first
+        analysis["folders"] = folder_overview(code_files)
+        key, left = top(ranked_files(parsed_data), 20)
+        analysis["key_files"] = "\n".join(f"- {p}" for p in key) + more(left, "files")
         return analysis
 
     def _create_summary_prompt(self, analysis: Dict[str, Any]) -> str:
@@ -123,10 +104,16 @@ class SummaryAgent:
             {self._format_dict(analysis['file_types'])}
 
             **Main Modules:**
-            {', '.join(analysis['main_modules']) if analysis['main_modules'] else 'None identified'}
+            {', '.join(analysis['main_modules'][:15]) if analysis['main_modules'] else 'None identified'}
 
-            **Key Dependencies:**
-            {', '.join(analysis['dependencies'][:10]) if analysis['dependencies'] else 'None identified'}
+            **Folders:**
+{analysis['folders']}
+
+            **Key files (most functions and classes):**
+{analysis['key_files']}
+
+            **Key Dependencies (most imported):**
+            {', '.join(analysis['dependencies'][:15]) if analysis['dependencies'] else 'None identified'}
 
             Please provide:
             1. **Overview**: What this codebase appears to be (application type, purpose)

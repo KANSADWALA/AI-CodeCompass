@@ -1,29 +1,19 @@
 import ast
-import json
-from typing import Dict, List, Any, Optional, Union
-import os
 import logging
-from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-# Try importing tree-sitter with more specific error handling
-TREE_SITTER_AVAILABLE = False
-tree_sitter_error = None
-
+# tree-sitter is optional: without it non-Python files fall back to regex parsing
 try:
-    from tree_sitter import Parser, Language
+    from tree_sitter import Parser
+    from tree_sitter_language_pack import get_language
     TREE_SITTER_AVAILABLE = True
+    tree_sitter_error = None
 except ImportError as e:
-    tree_sitter_error = f"tree_sitter not available: {e}"
-
-try:
-    from tree_sitter_languages import get_language
-    TREE_SITTER_LANGUAGES_AVAILABLE = True
-except ImportError as e:
-    TREE_SITTER_LANGUAGES_AVAILABLE = False
-    if tree_sitter_error is None:
-        tree_sitter_error = f"tree_sitter_languages not available: {e}"
+    TREE_SITTER_AVAILABLE = False
+    tree_sitter_error = f"tree-sitter-language-pack not available: {e}"
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +70,7 @@ class ParserAgent:
 
     def _setup_parsers(self):
         """Setup tree-sitter parsers with better error handling"""
-        if not TREE_SITTER_AVAILABLE or not TREE_SITTER_LANGUAGES_AVAILABLE:
+        if not TREE_SITTER_AVAILABLE:
             logger.warning(f"tree-sitter not fully available: {tree_sitter_error}")
             logger.warning("Falling back to AST-only parsing for Python and regex-based parsing for other languages")
             return
@@ -105,10 +95,7 @@ class ParserAgent:
         for ts_lang_name, lang_type in language_map.items():
             try:
                 logger.debug(f"Attempting to load tree-sitter parser for: {ts_lang_name}")
-                ts_lang = get_language(ts_lang_name)
-                parser = Parser()
-                parser.set_language(ts_lang)
-                self.parsers[lang_type.value] = parser
+                self.parsers[lang_type.value] = Parser(get_language(ts_lang_name))
                 successful_loads.append(ts_lang_name)
                 logger.debug(f"Successfully loaded parser for {ts_lang_name}")
             except Exception as e:
@@ -124,19 +111,19 @@ class ParserAgent:
         if failed_loads:
             logger.debug(f"Failed to load parsers for: {[name for name, _ in failed_loads]}")
 
-    def parse_files(self, code_files: Dict[str, str]) -> Dict[str, ParseResult]:
-        """Parse all code files and return structured results"""
+    def parse_files(self, code_files: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+        """Parse all code files. Returns plain dicts (ParseResult fields) so results are JSON-ready."""
         parsed_results = {}
         
         for file_path, content in code_files.items():
             try:
                 language_type = self._detect_language(file_path)
                 parsed_data = self._parse_file(content, language_type, file_path)
-                parsed_results[file_path] = parsed_data
+                parsed_results[file_path] = asdict(parsed_data)
                 logger.debug(f"Successfully parsed {file_path} ({language_type.value})")
             except Exception as e:
                 logger.error(f"Error parsing file {file_path}: {e}")
-                parsed_results[file_path] = ParseResult(
+                parsed_results[file_path] = asdict(ParseResult(
                     language=self._detect_language(file_path).value,
                     functions=[],
                     classes=[],
@@ -146,8 +133,8 @@ class ParserAgent:
                     lines=len(content.split('\n')) if content else 0,
                     size=len(content) if content else 0,
                     error=str(e)
-                )
-        
+                ))
+
         logger.info(f"Parsed {len(parsed_results)} files")
         return parsed_results
 
@@ -231,6 +218,7 @@ class ParserAgent:
             'function_definition': self._extract_function_info,
             'function_declaration': self._extract_function_info,
             'method_definition': self._extract_function_info,
+            'method_declaration': self._extract_function_info,
             'class_definition': self._extract_class_info,
             'class_declaration': self._extract_class_info,
             'import_statement': self._extract_import_info,
@@ -241,7 +229,7 @@ class ParserAgent:
             try:
                 info = node_extractors[node.type](node, content)
                 if info:
-                    if node.type in ['function_definition', 'function_declaration', 'method_definition']:
+                    if node.type in ['function_definition', 'function_declaration', 'method_definition', 'method_declaration']:
                         result.functions.append(info)
                     elif node.type in ['class_definition', 'class_declaration']:
                         result.classes.append(info)
@@ -319,9 +307,14 @@ class ParserAgent:
                 size=len(content)
             )
             
+            # Methods are recorded under their class, not again as top-level functions
+            method_ids = {
+                id(item) for cls in ast.walk(tree) if isinstance(cls, ast.ClassDef)
+                for item in cls.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
             for node in ast.walk(tree):
                 try:
-                    self._process_python_node(node, result)
+                    self._process_python_node(node, result, method_ids)
                 except Exception as e:
                     logger.debug(f"Error processing Python node {type(node).__name__}: {e}")
                     continue
@@ -342,20 +335,11 @@ class ParserAgent:
                 error=f"Syntax error at line {e.lineno}: {e.msg}"
             )
 
-    def _process_python_node(self, node, result: ParseResult):
+    def _process_python_node(self, node, result: ParseResult, method_ids: set):
         """Process individual Python AST nodes"""
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            func_info = {
-                "name": node.name,
-                "args": [arg.arg for arg in node.args.args],
-                "line_start": node.lineno,
-                "line_end": getattr(node, 'end_lineno', node.lineno),
-                "docstring": ast.get_docstring(node),
-                "decorators": [self._get_decorator_name(d) for d in node.decorator_list],
-                "is_async": isinstance(node, ast.AsyncFunctionDef),
-                "complexity": self._estimate_complexity(node)
-            }
-            result.functions.append(func_info)
+            if id(node) not in method_ids:
+                result.functions.append(self._python_function_info(node))
         
         elif isinstance(node, ast.ClassDef):
             class_info = {
@@ -368,17 +352,10 @@ class ParserAgent:
                 "decorators": [self._get_decorator_name(d) for d in node.decorator_list]
             }
             
-            # Extract methods
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    method_info = {
-                        "name": item.name,
-                        "args": [arg.arg for arg in item.args.args],
-                        "line_start": item.lineno,
-                        "is_async": isinstance(item, ast.AsyncFunctionDef),
-                        "decorators": [self._get_decorator_name(d) for d in item.decorator_list]
-                    }
-                    class_info["methods"].append(method_info)
+            class_info["methods"] = [
+                self._python_function_info(item) for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
             
             result.classes.append(class_info)
         
@@ -400,6 +377,18 @@ class ParserAgent:
                         "type": "from_import",
                         "line": node.lineno
                     })
+
+    def _python_function_info(self, node) -> Dict[str, Any]:
+        return {
+            "name": node.name,
+            "args": [arg.arg for arg in node.args.args],
+            "line_start": node.lineno,
+            "line_end": getattr(node, 'end_lineno', node.lineno),
+            "docstring": ast.get_docstring(node),
+            "decorators": [self._get_decorator_name(d) for d in node.decorator_list],
+            "is_async": isinstance(node, ast.AsyncFunctionDef),
+            "complexity": self._estimate_complexity(node)
+        }
 
     def _parse_javascript(self, content: str, language_type: LanguageType) -> ParseResult:
         """Enhanced JavaScript/TypeScript parsing"""
@@ -488,6 +477,10 @@ class ParserAgent:
             size=len(content)
         )
 
+    def detect_language(self, file_path: str) -> str:
+        """Language name for a path, e.g. 'python' or 'text'"""
+        return self._detect_language(file_path).value
+
     def _detect_language(self, file_path: str) -> LanguageType:
         """Detect programming language from file extension"""
         path = Path(file_path)
@@ -522,37 +515,24 @@ class ParserAgent:
                 complexity += len(child.values) - 1
         return complexity
     
-    def get_file_statistics(self, parsed_results: Dict[str, ParseResult]) -> Dict[str, Any]:
-        """Generate statistics from parsed results"""
-        total_files = len(parsed_results)
-        total_lines = sum(result.get('lines', 0) if isinstance(result, dict) else result.lines 
-                        for result in parsed_results.values())
-        total_functions = sum(len(result.get('functions', []) if isinstance(result, dict) else result.functions) 
-                            for result in parsed_results.values())
-        total_classes = sum(len(result.get('classes', []) if isinstance(result, dict) else result.classes) 
-                        for result in parsed_results.values())
-        
+    def get_file_statistics(self, parsed_results: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """Generate statistics from parse_files() output"""
+        results = list(parsed_results.values())
         languages = {}
-        for result in parsed_results.values():
-            lang = result.get('language', 'unknown') if isinstance(result, dict) else result.language
-            if lang not in languages:
-                languages[lang] = {"files": 0, "lines": 0}
-            languages[lang]["files"] += 1
-            languages[lang]["lines"] += result.get('lines', 0) if isinstance(result, dict) else result.lines
-        
-        errors = [f for f, result in parsed_results.items() if 
-                (result.get('error') if isinstance(result, dict) else result.error)]
-        tree_sitter_usage = sum(1 for result in parsed_results.values() if 
-                            (result.get('tree_sitter_used', False) if isinstance(result, dict) else result.tree_sitter_used))
-        
+        for r in results:
+            lang = languages.setdefault(r.get("language", "unknown"), {"files": 0, "lines": 0})
+            lang["files"] += 1
+            lang["lines"] += r.get("lines", 0)
+        errors = [f for f, r in parsed_results.items() if r.get("error")]
         return {
-            "total_files": total_files,
-            "total_lines": total_lines,
-            "total_functions": total_functions,
-            "total_classes": total_classes,
+            "total_files": len(results),
+            "total_lines": sum(r.get("lines", 0) for r in results),
+            "total_functions": sum(len(r.get("functions", [])) for r in results),
+            "total_classes": sum(len(r.get("classes", [])) for r in results),
+            "total_methods": sum(len(c.get("methods", [])) for r in results for c in r.get("classes", [])),
             "languages": languages,
             "files_with_errors": len(errors),
             "error_files": errors,
-            "tree_sitter_files": tree_sitter_usage,
-            "parsers_loaded": list(self.parsers.keys())
+            "tree_sitter_files": sum(1 for r in results if r.get("tree_sitter_used")),
+            "parsers_loaded": list(self.parsers.keys()),
         }

@@ -1,208 +1,109 @@
-# Import necessary modules
-from fastapi import FastAPI, HTTPException, BackgroundTasks, status
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, validator
-from typing import Optional, Dict, Any, List, Union
-import os
-import tempfile
-import shutil
+import json
 import logging
-import traceback
+import os
+import queue
+import shutil
+import tempfile
 import time
+import threading
+from collections import OrderedDict
 from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
 
-# Local imports
-from agents.code_fetcher import CodeFetcherAgent
-from agents.summary_agent import SummaryAgent
-from agents.doc_generator import DocumentationGenerator
-from agents.parser_agent import ParserAgent
-from agents.qa_agent import QAAgent
-from agents.refactor_agent import RefactorAgent
-from core.graph_workflow import DevCopilotState
-from core.vector_store import CodeVectorStore
-from core.embeddings import CodeEmbeddingProcessor
-
-# Load environment variables
 from dotenv import load_dotenv
-load_dotenv(dotenv_path=".env", override=True)
-print("✅ ENV DEBUG - GITHUB_TOKEN:", os.getenv("GITHUB_TOKEN")[:10])
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
+load_dotenv()
 
+from agents.code_fetcher import CodeFetcherAgent  # noqa: E402  (after load_dotenv so env vars apply)
+from core.file_store import FileStore  # noqa: E402
+from core.llm import model_status  # noqa: E402
+from agents.doc_generator import DocumentationGenerator  # noqa: E402
+from agents.fixer_agent import FixerAgent, sha  # noqa: E402
+from agents.parser_agent import ParserAgent  # noqa: E402
+from agents.qa_agent import QAAgent  # noqa: E402
+from agents.refactor_agent import RefactorAgent  # noqa: E402
+from agents.planner_agent import PlannerAgent  # noqa: E402
+from agents.summary_agent import SummaryAgent  # noqa: E402
+from core.embeddings import CodeEmbeddingProcessor  # noqa: E402
+from core.memory import MemoryStore  # noqa: E402
+from core.graph_workflow import CodeCompassState, CodeCompassWorkflow, TaskType  # noqa: E402
+from core.vector_store import CodeVectorStore  # noqa: E402
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Global agents - will be initialized in lifespan
-agents = {}
-workflow = None
+VERSION = "2.1.0"
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
+# Reading arbitrary server folders is only safe when the API runs on your own machine
+
+agents: Dict[str, Any] = {}
+workflow: Optional[CodeCompassWorkflow] = None
+# ponytail: last analyzed repo, shared by all clients; follow-up /question calls use it. Per-session store if multi-user.
+last_repo: Dict[str, Any] = {}
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Manage application lifespan - startup and shutdown"""
-    # Startup
-    logger.info("Starting DevCopilot AI initialization...")
-    
-    global agents, workflow
-    
-    try:
-        # Initialize agents one by one with error handling
-        logger.info("Initializing parser agent...")
-        agents["parser"] = ParserAgent()
-        logger.info("Parser agent initialized successfully")
-        
-        # Initialize other agents with fallback handling
-        try:
-            logger.info("Initializing vector store...")
-            agents["vector_store"] = CodeVectorStore()
-            logger.info("Vector store initialized")
-        except Exception as e:
-            logger.warning(f"Vector store initialization failed: {e}")
-            agents["vector_store"] = None
-        
-        try:
-            logger.info("Initializing embedding processor...")
-            agents["embedding_processor"] = CodeEmbeddingProcessor()
-            logger.info("Embedding processor initialized")
-        except Exception as e:
-            logger.warning(f"Embedding processor initialization failed: {e}")
-            agents["embedding_processor"] = None
-        
-        try:
-            logger.info("Initializing code fetcher...")
-            agents["code_fetcher"] = CodeFetcherAgent()
-            logger.info("Code fetcher initialized")
-        except Exception as e:
-            logger.warning(f"Code fetcher initialization failed: {e}")
-            agents["code_fetcher"] = None
-        
-        try:
-            logger.info("Initializing summary agent...")
-            agents["summary"] = SummaryAgent()
-            logger.info("Summary agent initialized")
-        except Exception as e:
-            logger.warning(f"Summary agent initialization failed: {e}")
-            agents["summary"] = None
-        
-        try:
-            logger.info("Initializing QA agent...")
-            agents["qa"] = QAAgent()
-            logger.info("QA agent initialized")
-        except Exception as e:
-            logger.warning(f"QA agent initialization failed: {e}")
-            agents["qa"] = None
-        
-        try:
-            logger.info("Initializing documentation generator...")
-            agents["doc_generator"] = DocumentationGenerator()
-            logger.info("Documentation generator initialized")
-        except Exception as e:
-            logger.warning(f"Documentation generator initialization failed: {e}")
-            agents["doc_generator"] = None
-        
-        try:
-            logger.info("Initializing refactor agent...")
-            agents["refactor"] = RefactorAgent()
-            logger.info("Refactor agent initialized")
-        except Exception as e:
-            logger.warning(f"Refactor agent initialization failed: {e}")
-            agents["refactor"] = None
-        
-        # Initialize workflow only if core agents are available
-        if agents.get("parser"):
-            try:
-                logger.info("Initializing workflow...")
-                from core.graph_workflow import DevCopilotWorkflow
-                workflow = DevCopilotWorkflow(agents)
-                logger.info("Workflow initialized")
-            except Exception as e:
-                logger.warning(f"Workflow initialization failed: {e}")
-                workflow = None
-        
-        # Log successful initialization
-        initialized_agents = [name for name, agent in agents.items() if agent is not None]
-        logger.info(f"DevCopilot AI initialized successfully with agents: {initialized_agents}")
-        
-        if not initialized_agents:
-            logger.error("No agents were successfully initialized!")
-        
-    except Exception as e:
-        logger.error(f"Critical error during initialization: {e}")
-        logger.error(f"Traceback: {traceback.format_exc()}")
-        # Don't raise the exception - let the app start with limited functionality
-    
+    global workflow
+    agents.update({
+        "parser": ParserAgent(),
+        "vector_store": CodeVectorStore(),  # embedding model loads lazily on first Q&A
+        "embedding_processor": CodeEmbeddingProcessor(),
+        "code_fetcher": CodeFetcherAgent(),
+        "summary": SummaryAgent(),
+        "qa": QAAgent(),
+        "doc_generator": DocumentationGenerator(),
+        "refactor": RefactorAgent(),
+        "planner": PlannerAgent(),
+        "fixer": FixerAgent(),
+        "memory": MemoryStore(),
+    })
+    workflow = CodeCompassWorkflow(agents)
+    stored = agents["memory"].load_repo()  # follow-up questions keep working after a restart
+    if stored:
+        last_repo.update(stored)
+        logger.info(f"Restored last analyzed repo {stored['label'] or stored['repo_id']} from memory")
+    logger.info(f"AI CodeCompass ready with agents: {list(agents)}")
     yield
-    
-    # Shutdown
-    logger.info("Shutting down DevCopilot AI...")
+    agents.clear()
+
 
 app = FastAPI(
-    title="DevCopilot AI API",
-    version="2.0.0",
-    description="Enhanced AI-powered code analysis and development assistant",
-    lifespan=lifespan
+    title="AI CodeCompass API",
+    version=VERSION,
+    description="AI-powered code analysis and development assistant",
+    lifespan=lifespan,
 )
 
-# Enhanced CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Configure appropriately for production
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["*"],
-    expose_headers=["X-Process-Time"]
-)
 
-# Define task types as constants
-class TaskType(str):
-    SUMMARY = "summary"
-    QA = "qa"
-    DOCS = "docs"
-    REFACTOR = "refactor"
-    PARSE = "parse"
-
-# Request model for analysis
 class AnalyzeRequest(BaseModel):
-    repo_url: Optional[str] = Field(None, description="Git repository URL to analyze")
-    repo_path: Optional[str] = Field(None, description="Local path to repository")
-    task_type: str = Field(TaskType.SUMMARY, description="Type of analysis to perform")
-    user_query: Optional[str] = Field(None, description="Specific question or query")
-    max_files: Optional[int] = Field(100, ge=1, le=1000, description="Maximum number of files to process")
-    include_tests: bool = Field(True, description="Whether to include test files in analysis")
-    file_extensions: Optional[List[str]] = Field(None, description="Specific file extensions to analyze")
+    repo_url: Optional[str] = Field(None, description="GitHub repository URL to analyze")
+    repo_path: Optional[str] = Field(None, description="Local path (only if ALLOW_LOCAL_REPO_PATH=true)")
+    task_type: TaskType = "summary"
+    user_query: Optional[str] = Field(None, max_length=2000, description="Question for the qa task")
+    max_files: Optional[int] = Field(None, ge=1, description="Optional cap on files to process (default: all)")
+    include_tests: bool = True
+    file_extensions: Optional[List[str]] = None
+    # Results of a previous call, sent back to skip fetching and parsing
     code_files: Optional[Dict[str, str]] = None
     parsed_code: Optional[Dict[str, Any]] = None
-    embeddings_created: Optional[bool] = False
+    repo_id: Optional[str] = Field(None, max_length=64, description="Re-run on a remembered repo (from an "
+                                                                    "earlier response) instead of fetching it")
+    label: Optional[str] = Field(None, max_length=300, description="Name to remember the repo by (default: URL)")
+    conversation_id: Optional[str] = Field(None, max_length=64, description="qa: continue this conversation")
 
-    @validator('task_type')
-    def validate_task_type(cls, v):
-        valid_types = [TaskType.SUMMARY, TaskType.QA, TaskType.DOCS, TaskType.REFACTOR, TaskType.PARSE]
-        if v not in valid_types:
-            raise ValueError(f'task_type must be one of: {valid_types}')
-        return v
 
-# Model for parsed code results
-class ParseResult(BaseModel):
-    language: str
-    functions: List[Dict[str, Any]]
-    classes: List[Dict[str, Any]]
-    imports: List[Dict[str, Any]]
-    variables: List[Dict[str, Any]]
-    exports: List[Dict[str, Any]]
-    lines: int
-    size: int
-    error: Optional[str] = None
-    tree_sitter_used: bool = False
-
-# Response model for analysis results
 class AnalyzeResponse(BaseModel):
     success: bool
     task_type: str
-    result: Union[str, Dict[str, Any]]
+    result: str
+    sources: List[Dict[str, Any]] = []
+    steps: List[Dict[str, Any]] = []  # qa: the agent's tool calls, in order
+    findings: List[Dict[str, Any]] = []  # refactor: static-analysis findings, most severe first
+    verification: Dict[str, Any] = {}    # qa: self-check of the answer against the repo
     metadata: Dict[str, Any] = {}
     statistics: Optional[Dict[str, Any]] = None
     processing_time: float
@@ -210,319 +111,410 @@ class AnalyzeResponse(BaseModel):
     code_files: Optional[Dict[str, str]] = None
     parsed_code: Optional[Dict[str, Any]] = None
 
-# Request model for Q&A
-class QuestionRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=1000)
-    context: Optional[str] = Field(None, description="Additional context for the question")
 
-# Response model for Q&A
+class QuestionRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=2000)
+    context: Optional[str] = Field(None, max_length=5000, description="Additional context for the question")
+    conversation_id: Optional[str] = Field(None, max_length=64, description="Continue this conversation")
+    repo_id: Optional[str] = Field(None, max_length=64, description="Ask about a remembered repo (see /repos)")
+
+
 class QuestionResponse(BaseModel):
     answer: str
     sources: List[Dict[str, Any]] = []
-    confidence: Optional[float] = None
+    steps: List[Dict[str, Any]] = []
+    mode: str = "agent"
+    verification: Dict[str, Any] = {}
+    conversation_id: Optional[str] = None
+    repo_id: Optional[str] = None
 
-# Response model for health check
+
 class HealthResponse(BaseModel):
     status: str
     version: str
     agents_loaded: List[str]
     parsers_available: List[str]
+    models: Dict[str, Any] = {}   # configured models and whether Ollama has them
 
-# Custom exception handler
-@app.exception_handler(ValueError)
-async def value_error_handler(request, exc):
-    return JSONResponse(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        content={"error": "Validation Error", "detail": str(exc)}
-    )
 
-# Health check endpoint
-@app.get("/health", response_model=HealthResponse)
-async def health_check():
-    """Health check endpoint"""
-    if not agents:
-        raise HTTPException(status_code=503, detail="Agents not initialized")
-    
-    return HealthResponse(
-        status="healthy",
-        version="2.0.0",
-        agents_loaded=list(agents.keys()),
-        parsers_available=list(agents["parser"].parsers.keys()) if "parser" in agents else []
-    )
+def last_repo_label(code_files: Dict[str, str]) -> Optional[str]:
+    """Re-runs send files without a URL; keep the label of the repo they came from."""
+    return last_repo.get("label") if last_repo.get("code_files") and set(code_files) <= set(last_repo["code_files"]) \
+        else None
 
-# Main analysis endpoint
-@app.post("/analyze", response_model=AnalyzeResponse)
-async def analyze_repo(request: AnalyzeRequest):
-    """Analyze a repository with enhanced error handling and validation"""
-    start_time = time.time()
-    
+
+def _run_analysis(request: AnalyzeRequest, files: Optional[FileStore] = None) -> AnalyzeResponse:
+    """`files`: an already-fetched store (zip upload); kept out of the request model, which would copy it."""
+    start = time.time()
     try:
-        if not workflow:
+        if workflow is None:
             raise HTTPException(status_code=503, detail="Workflow not initialized")
-        
-        # Create state object
-        state = DevCopilotState(
-            repo_url=request.repo_url,
-            repo_path=request.repo_path,
+        if request.repo_path and not request.code_files and os.getenv("ALLOW_LOCAL_REPO_PATH", "false").lower() != "true":
+            raise ValueError("repo_path is disabled; set ALLOW_LOCAL_REPO_PATH=true to allow local folders")
+
+        code_files, parsed_code = files or request.code_files or {}, request.parsed_code or {}
+        if request.repo_id and not code_files:
+            stored = dict(last_repo) if last_repo.get("repo_id") == request.repo_id else \
+                agents["memory"].load_repo(request.repo_id)
+            if not stored:
+                raise ValueError(f"Repo {request.repo_id} is no longer remembered; analyze it again")
+            code_files, parsed_code = stored["code_files"], stored["parsed_code"]
+            request.label = request.label or stored.get("label")
+        result = workflow.run(CodeCompassState(
+            repo_url=None if code_files else request.repo_url,
+            repo_path=None if code_files else request.repo_path,
             task_type=request.task_type,
-            user_query=request.user_query
-        )
-        
-        # Add request parameters to state
-        state.max_files = request.max_files
-        state.include_tests = request.include_tests
-        state.file_extensions = request.file_extensions
-
-        # ✅ ADD THIS: preload previous data
-        if request.code_files:
-            logger.info(f"🔁 Reusing previous analysis data - {len(request.code_files)} files, embeddings: {request.embeddings_created}")
-            state.code_files = request.code_files
-            state.parsed_code = request.parsed_code or {}
-            state.embeddings_created = request.embeddings_created or False
-            # FLAG to skip processing steps
-            state.skip_processing = True
-        
-        # Run workflow
-        logger.info(f"Starting {request.task_type} analysis")
-        result = workflow.run(state)
-        logger.info(f"DEBUG: Final result has {len(result.code_files)} code files") 
-
-        # Defensive fallback if result is unexpectedly a dict
-        if isinstance(result, dict):
-            logger.warning("⚠️ workflow.run() returned a dict instead of DevCopilotState")
-            result = DevCopilotState(**result)
-                
-        # Calculate processing time
-        processing_time = time.time() - start_time
-        
-        # Prepare response based on task type
-        if request.task_type == TaskType.PARSE:
-            # For parse tasks, return structured parsing results
-            response_result = {
-                "parsed_files": result.parsed_data if hasattr(result, 'parsed_data') else {},
-                "statistics": agents["parser"].get_file_statistics(result.parsed_data) if hasattr(result, 'parsed_data') else {}
-            }
-        else:
-            # For other tasks, return the appropriate result
-            if result.task_type == TaskType.SUMMARY:
-                response_result = result.summary or "⚠️ Summary generation failed or returned no output."
-            elif result.task_type == TaskType.QA:
-                response_result = result.qa_response or "⚠️ No answer generated."
-            elif result.task_type == TaskType.DOCS:
-                response_result = result.documentation or "⚠️ Documentation generation failed."
-            elif result.task_type == TaskType.REFACTOR:
-                response_result = result.refactor_suggestions or "⚠️ No refactor suggestions generated."
-            else:
-                response_result = "⚠️ No result generated"
+            user_query=request.user_query,
+            max_files=request.max_files,
+            include_tests=request.include_tests,
+            file_extensions=request.file_extensions,
+            code_files=code_files,
+            parsed_code=parsed_code,
+        ))
+        output = {
+            "summary": result.summary,
+            "qa": result.qa_response,
+            "docs": result.documentation,
+            "refactor": result.refactor_suggestions,
+            "auto": result.final_answer,
+        }[request.task_type] or "No result generated."
+        memory = agents["memory"]
+        label = request.label or request.repo_url or request.repo_path or last_repo_label(result.code_files)
+        rid = memory.save_repo(result.code_files, result.parsed_code, label)
+        with repo_lock:
+            last_repo.clear()
+            last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code, repo_id=rid, label=label)
+            proposals.clear()  # fixes proposed against the previous repo no longer apply
+        on_disk = isinstance(result.code_files, FileStore)
+        remembered = {"repo_id": rid}
+        if result.refactor_findings or result.analyzer_status:
+            remembered["trend"] = memory.findings_trend(label, rid, result.refactor_findings)
+        memory.record_run(rid, request.task_type, result.refactor_findings if result.analyzer_status else None)
+        if request.task_type in ("qa", "auto") and result.qa_response:  # auto counts when a Q&A step ran
+            cid = memory.conversation(request.conversation_id, rid)
+            memory.add_turn(cid, request.user_query or "", output, {"sources": result.qa_sources})
+            remembered["conversation_id"] = cid
 
         return AnalyzeResponse(
             success=True,
-            task_type=result.task_type,
-            result=response_result,
-            code_files=result.code_files, # Include code files if available
-            parsed_code=result.parsed_code, # Include parsed code if available
-           
-            # Include metadata for debugging
+            task_type=request.task_type,
+            result=output,
+            sources=result.qa_sources,
+            steps=result.qa_steps,
+            findings=result.refactor_findings,
+            verification=result.qa_verification,
             metadata={
-                "messages": [msg.content for msg in result.messages] if hasattr(result, 'messages') else [],
-                "repo_info": {
-                    "url": request.repo_url,
-                    "path": request.repo_path,
-                    "max_files": request.max_files,
-                    "include_tests": request.include_tests
-                }
+                "messages": result.messages,
+                "skipped_large_files": result.skipped_large_files,
+                "analyzers": result.analyzer_status,
+                "memory": remembered,
+                "plan": result.plan,
+                "step_results": [{k: v for k, v in r.items() if k != "output"} for r in result.step_results],
+                "repo_info": {"url": request.repo_url, "max_files": request.max_files,
+                              "include_tests": request.include_tests},
+                "repo_id": rid,
+                # Lines per file (from the parser), so clients can show stats without the files themselves
+                "file_lines": {p: d.get("lines", 0) for p, d in result.parsed_code.items() if isinstance(d, dict)},
             },
-            statistics=agents["parser"].get_file_statistics(result.parsed_code) if hasattr(result, 'parsed_code') else None,
-            processing_time=processing_time,
-            files_processed=len(result.code_files) if hasattr(result, 'code_files') else 0
+            statistics=agents["parser"].get_file_statistics(result.parsed_code),
+            processing_time=time.time() - start,
+            files_processed=len(result.code_files),
+            # A disk-backed repo stays on the server (send repo_id back to re-run); small inline repos echo back
+            code_files=None if on_disk else result.code_files,
+            parsed_code=None if on_disk else result.parsed_code,
         )
-        
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Analysis failed: {e}")
-        processing_time = time.time() - start_time
-        
+        # ValueError = bad input (bad URL, no files...); anything else is a bug worth a traceback
+        if isinstance(e, ValueError):
+            logger.warning(f"Analysis rejected: {e}")
+        else:
+            logger.exception("Analysis failed")
         return AnalyzeResponse(
             success=False,
             task_type=request.task_type,
-            result=f"Analysis failed: {str(e)}",
+            result=f"Analysis failed: {e}",
             metadata={"error": str(e)},
-            processing_time=processing_time,
-            files_processed=0
+            processing_time=time.time() - start,
+            files_processed=0,
         )
 
-# Q&A endpoint
-@app.post("/question", response_model=QuestionResponse)
-async def ask_question(request: QuestionRequest):
-    """Ask a question about the analyzed codebase"""
+
+@app.get("/health", response_model=HealthResponse)
+def health_check():
+    if not agents:
+        raise HTTPException(status_code=503, detail="Agents not initialized")
+    return HealthResponse(
+        status="healthy",
+        version=VERSION,
+        agents_loaded=list(agents.keys()),
+        parsers_available=list(agents["parser"].parsers.keys()),
+        models=model_status(),
+    )
+
+
+# Plain `def` endpoints: FastAPI runs them in a thread pool, so slow LLM calls don't block the server
+@app.post("/analyze", response_model=AnalyzeResponse)
+def analyze_repo(request: AnalyzeRequest):
+    """Analyze a GitHub repository (or files returned by an earlier call)"""
+    return _run_analysis(request)
+
+
+@app.post("/analyze-zip", response_model=AnalyzeResponse)
+def analyze_zip(
+    file: UploadFile = File(..., description="Zipped repository"),
+    task_type: TaskType = Form("summary"),
+    user_query: Optional[str] = Form(None),
+    max_files: Optional[int] = Form(None, ge=1),
+    include_tests: bool = Form(True),
+):
+    """Analyze an uploaded zip of a repository"""
+    # The upload is already spooled to disk by the server; read the zip from there instead of into memory
+    size = file.file.seek(0, os.SEEK_END)
+    file.file.seek(0)
+    if size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Zip exceeds {MAX_UPLOAD_MB} MB (set MAX_UPLOAD_MB to raise it)")
     try:
-        if not agents or "qa" not in agents:
-            raise HTTPException(status_code=503, detail="Q&A agent not available")
-        
-        # Use the QA agent to answer the question
-        qa_agent = agents["qa"]
-        
-        # This would need to be implemented based on your QA agent's interface
-        answer = qa_agent.answer_question(request.question, context=request.context)
-        
-        return QuestionResponse(
-            answer=answer.get("answer", "No answer available"),
-            sources=answer.get("sources", []),
-            confidence=answer.get("confidence")
-        )
-        
-    except Exception as e:
-        logger.error(f"Question answering failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to answer question: {str(e)}")
-
-# File parsing endpoint
-# File parsing endpoint completion
-@app.post("/parse-files")
-async def parse_files(files: Dict[str, str]):
-    """Parse individual files without full repository analysis"""
-    try:
-        if not agents or "parser" not in agents:
-            raise HTTPException(status_code=503, detail="Parser agent not available")
-        
-        parser_agent = agents["parser"]
-        parsed_results = parser_agent.parse_files(files)
-        
-        # Generate statistics
-        statistics = parser_agent.get_file_statistics(parsed_results)
-        
-        return {
-            "success": True,
-            "parsed_files": {
-                file_path: {
-                    "language": result.language,
-                    "functions": result.functions,
-                    "classes": result.classes,
-                    "imports": result.imports,
-                    "variables": result.variables,
-                    "exports": result.exports,
-                    "lines": result.lines,
-                    "size": result.size,
-                    "error": result.error,
-                    "tree_sitter_used": result.tree_sitter_used
-                }
-                for file_path, result in parsed_results.items()
-            },
-            "statistics": statistics
-        }
-        
-    except Exception as e:
-        logger.error(f"File parsing failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to parse files: {str(e)}")
-
-# Get repository structure endpoint
-@app.get("/repo-structure/{repo_id}")
-async def get_repo_structure(repo_id: str):
-    """Get the structure of a previously analyzed repository"""
-    try:
-        # This would need to be implemented based on your storage system
-        # For now, return a placeholder response
-        return {
-            "repo_id": repo_id,
-            "structure": "Repository structure would be returned here",
-            "message": "This endpoint needs to be implemented based on your storage system"
-        }
-    except Exception as e:
-        logger.error(f"Failed to get repository structure: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get repository structure: {str(e)}")
-
-# Get supported languages endpoint
-@app.get("/supported-languages")
-async def get_supported_languages():
-    """Get list of supported programming languages"""
-    try:
-        if not agents or "parser" not in agents:
-            raise HTTPException(status_code=503, detail="Parser agent not available")
-        
-        parser_agent = agents["parser"]
-        
-        return {
-            "supported_languages": list(parser_agent.supported_extensions.values()),
-            "file_extensions": parser_agent.supported_extensions,
-            "tree_sitter_parsers": list(parser_agent.parsers.keys()) if hasattr(parser_agent, 'parsers') else [],
-            "tree_sitter_available": hasattr(parser_agent, 'parsers') and bool(parser_agent.parsers)
-        }
-        
-    except Exception as e:
-        logger.error(f"Failed to get supported languages: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get supported languages: {str(e)}")
-
-# Background task status endpoint
-@app.get("/task-status/{task_id}")
-async def get_task_status(task_id: str):
-    """Get the status of a background task"""
-    # This would need to be implemented with a task tracking system
-    return {
-        "task_id": task_id,
-        "status": "This endpoint needs to be implemented with a task tracking system",
-        "message": "Consider using Celery or similar for background task management"
-    }
-
-# Cleanup endpoint for development
-@app.delete("/cleanup")
-async def cleanup_resources():
-    """Clean up temporary resources (development only)"""
-    try:
-        # Clean up temporary directories
-        temp_dirs_cleaned = 0
-        temp_dir = tempfile.gettempdir()
-        
-        for item in os.listdir(temp_dir):
-            if item.startswith("devcopilot_"):
-                item_path = os.path.join(temp_dir, item)
-                if os.path.isdir(item_path):
-                    shutil.rmtree(item_path)
-                    temp_dirs_cleaned += 1
-        
-        return {
-            "success": True,
-            "message": f"Cleaned up {temp_dirs_cleaned} temporary directories",
-            "temp_dirs_cleaned": temp_dirs_cleaned
-        }
-        
-    except Exception as e:
-        logger.error(f"Cleanup failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Cleanup failed: {str(e)}")
-
-# Error handling middleware
-@app.middleware("http")
-async def add_process_time_header(request, call_next):
-    """Add processing time header to responses"""
-    import time
-    start_time = time.time()
-    response = await call_next(request)
-    process_time = time.time() - start_time
-    response.headers["X-Process-Time"] = str(process_time)
+        # A real temp file: zipfile needs seekable(), which SpooledTemporaryFile lacks before Python 3.11
+        with tempfile.TemporaryFile() as tmp:
+            shutil.copyfileobj(file.file, tmp, 1024 * 1024)
+            tmp.seek(0)
+            code_files, skipped = agents["code_fetcher"].fetch_from_zip_file(tmp)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not code_files:
+        raise HTTPException(status_code=400, detail="No supported source files found in the zip")
+    response = _run_analysis(AnalyzeRequest(
+        task_type=task_type, user_query=user_query, max_files=max_files,
+        include_tests=include_tests, label=(file.filename or "upload.zip")[:300],
+    ), files=code_files)
+    response.metadata.setdefault("skipped_large_files", []).extend(skipped)
     return response
 
-# Root endpoint
-@app.get("/")
-async def root():
-    """Root endpoint with API information"""
+
+def _prepare_question(request: QuestionRequest):
+    """Pick the repo (conversation's, repo_id's or the current one) and build the agent's context."""
+    if workflow is None:
+        raise HTTPException(status_code=503, detail="Workflow not initialized")
+    memory = agents["memory"]
+    wanted = request.repo_id or (memory.conversation_repo(request.conversation_id) if request.conversation_id else None)
+    if wanted and wanted != last_repo.get("repo_id"):
+        stored = memory.load_repo(wanted)
+        if not stored:
+            raise HTTPException(status_code=404, detail=f"Repo {wanted} is not in memory; see /repos")
+        with repo_lock:
+            last_repo.clear()
+            last_repo.update(stored)
+            proposals.clear()
+    if not last_repo.get("code_files"):
+        raise HTTPException(status_code=400, detail="No repository analyzed yet; run /analyze first")
+    snapshot = dict(last_repo)
+    cid = memory.conversation(request.conversation_id, snapshot.get("repo_id") or "")
+    context = "\n\n".join(c for c in (memory.history_context(cid), request.context) if c) or None
+    return snapshot, cid, context, workflow.repo_index(CodeCompassState(**snapshot))
+
+
+def _answer(request: QuestionRequest, prepared, on_event=None) -> QuestionResponse:
+    snapshot, cid, context, repo = prepared
+    result = agents["qa"].answer_question(request.question, repo, extra_context=context, on_event=on_event)
+    agents["memory"].add_turn(cid, request.question, result["answer"],
+                              {"sources": result["sources"], "mode": result["mode"]})
+    return QuestionResponse(**result, conversation_id=cid, repo_id=snapshot.get("repo_id"))
+
+
+@app.post("/question", response_model=QuestionResponse)
+def ask_question(request: QuestionRequest):
+    """Ask a follow-up question about the repository from the most recent analysis"""
+    prepared = _prepare_question(request)
+    try:
+        return _answer(request, prepared)
+    except Exception as e:  # usually Ollama unreachable or the model missing
+        logger.exception("Question answering failed")
+        raise HTTPException(status_code=502, detail=f"Question answering failed: {e}") from e
+
+
+@app.post("/question/stream")
+def ask_question_stream(request: QuestionRequest):
+    """Same as /question, but streams the agent's steps as they happen: one JSON object per line.
+
+    Events: thinking, tool_call, tool_result, check, fallback; then exactly one final
+    {"type": "answer", ...QuestionResponse} or {"type": "error", "detail"}."""
+    prepared = _prepare_question(request)  # bad requests fail fast with a normal HTTP error
+    events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
+
+    def work():
+        try:
+            events.put({"type": "answer", **_answer(request, prepared, on_event=events.put).model_dump()})
+        except Exception as e:  # noqa: BLE001 - reported to the client as an event
+            logger.exception("Streaming question failed")
+            events.put({"type": "error", "detail": f"Question answering failed: {e}"})
+        finally:
+            events.put(None)
+
+    def lines():
+        threading.Thread(target=work, daemon=True).start()
+        # ponytail: if the client disconnects the worker still finishes (an LLM call can't be cancelled)
+        while (event := events.get()) is not None:
+            yield json.dumps(event, default=str) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+
+@app.get("/repos")
+def list_repos():
+    """Repos remembered from earlier analyses (most recent first)."""
+    return {"repos": agents["memory"].list_repos(), "current": last_repo.get("repo_id"),
+            "memory_enabled": agents["memory"].enabled}
+
+
+@app.get("/storage")
+def get_storage():
+    """Everything kept on disk: remembered repos (with sizes), unused store files and the memory database."""
+    return {**agents["memory"].storage(), "current": last_repo.get("repo_id")}
+
+
+def _forget_current() -> Optional[str]:
+    """Drop the in-process copy of the current repo (and its search index); returns its store file, if any."""
+    with repo_lock:
+        files = last_repo.get("code_files")
+        last_repo.clear()
+        proposals.clear()
+    agents["vector_store"].clear()
+    return files.path if isinstance(files, FileStore) else None
+
+
+@app.delete("/repos/{repo_id}")
+def delete_repo(repo_id: str):
+    """Delete a repo's stored copy, conversations and run history. The original repo/folder is never touched."""
+    memory = agents["memory"]
+    store = _forget_current() if repo_id == last_repo.get("repo_id") else None
+    found = memory.delete_repo(repo_id)
+    if store:  # memory off: the current repo's copy isn't in the database, but it's still on disk
+        memory.drop_store(store)
+        found = True
+    if not found:
+        raise HTTPException(status_code=404, detail="Unknown repo; see /storage")
+    return {"deleted": repo_id, **memory.storage()}
+
+
+@app.delete("/storage")
+def delete_all_storage():
+    """Delete every remembered repo, conversation and run, and every leftover store file."""
+    _forget_current()
+    return agents["memory"].delete_all()
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: str):
+    messages = agents["memory"].messages(conversation_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="Unknown conversation")
+    return {"conversation_id": conversation_id, "repo_id": agents["memory"].conversation_repo(conversation_id),
+            "messages": messages}
+
+
+# ---------- fix-it agent: propose -> (user reviews diff) -> apply or reject ----------
+
+MAX_PROPOSALS = 20
+proposals: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+repo_lock = threading.Lock()  # apply mutates last_repo while other requests may read it
+
+
+class FixRequest(BaseModel):
+    file: Optional[str] = None
+    line: Optional[int] = Field(None, ge=1)
+    instruction: str = Field("", max_length=2000)
+    finding: Optional[Dict[str, Any]] = None  # one entry from /analyze "findings"
+
+
+@app.post("/fix")
+def propose_fix(request: FixRequest):
+    """Propose a patch. Nothing is changed until /fix/{id}/apply is called."""
+    if not last_repo.get("code_files"):
+        raise HTTPException(status_code=400, detail="No repository analyzed yet; run /analyze first")
+    if not request.file and not (request.finding or {}).get("file"):
+        raise HTTPException(status_code=400, detail="Give a file (or a finding that has one)")
+    result = agents["fixer"].propose(workflow.repo_index(CodeCompassState(**last_repo)), request.file or "",
+                                     request.line, request.instruction, request.finding)
+    if not result["ok"]:
+        raise HTTPException(status_code=422, detail=result["error"])
+    proposal = result["proposal"]
+    with repo_lock:
+        proposals[proposal["id"]] = proposal
+        while len(proposals) > MAX_PROPOSALS:
+            proposals.popitem(last=False)
+    return {k: v for k, v in proposal.items() if k not in ("new_content", "original_sha")}
+
+
+@app.post("/fix/{proposal_id}/apply")
+def apply_fix(proposal_id: str):
+    """Apply an approved proposal to the analyzed repo (in memory) and return the patch to download."""
+    with repo_lock:
+        proposal = proposals.get(proposal_id)
+        if proposal is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired proposal (already applied or rejected?)")
+        current = last_repo.get("code_files", {}).get(proposal["file"])
+        if current is None or sha(current) != proposal["original_sha"]:
+            proposals.pop(proposal_id)
+            raise HTTPException(status_code=409, detail="The file changed since this fix was proposed; propose it again")
+        proposals.pop(proposal_id)
+        reparsed = agents["parser"].parse_files({proposal["file"]: proposal["new_content"]})
+        store = last_repo["code_files"]
+        if isinstance(store, FileStore):  # edit the one row on disk, no copy of the repo
+            store.put(proposal["file"], proposal["new_content"], reparsed.get(proposal["file"]))
+            new_id = store.repo_id
+            if last_repo.get("repo_id"):
+                agents["memory"].rekey(last_repo["repo_id"], new_id, store.path)
+            last_repo.update(repo_id=new_id, parsed_code=store.parsed)
+        else:
+            code_files = {**store, proposal["file"]: proposal["new_content"]}
+            parsed = {**last_repo.get("parsed_code", {}), **reparsed}
+            new_id = agents["memory"].update_file(last_repo.get("repo_id"), proposal["file"],
+                                                  proposal["new_content"], parsed) if last_repo.get("repo_id") else None
+            last_repo.update(code_files=code_files, parsed_code=parsed, repo_id=new_id or last_repo.get("repo_id"))
+    return {"applied": True, "file": proposal["file"], "patch": proposal["diff"], "repo_id": last_repo.get("repo_id"),
+            "new_content": proposal["new_content"],
+            "note": "Applied to the analyzed copy. To change your files, run: git apply <patch file>"}
+
+
+@app.delete("/fix/{proposal_id}")
+def reject_fix(proposal_id: str):
+    with repo_lock:
+        if proposals.pop(proposal_id, None) is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired proposal")
+    return {"rejected": True}
+
+
+@app.post("/parse-files")
+def parse_files(files: Dict[str, str]):
+    """Parse individual files ({path: content}) without full repository analysis"""
+    parser = agents["parser"]
+    parsed = parser.parse_files(files)
+    return {"success": True, "parsed_files": parsed, "statistics": parser.get_file_statistics(parsed)}
+
+
+@app.get("/supported-languages")
+def get_supported_languages():
+    parser = agents["parser"]
     return {
-        "message": "DevCopilot AI API",
-        "version": "2.0.0",
-        "description": "Enhanced AI-powered code analysis and development assistant",
-        "endpoints": {
-            "health": "/health",
-            "analyze": "/analyze",
-            "question": "/question",
-            "parse-files": "/parse-files",
-            "supported-languages": "/supported-languages",
-            "docs": "/docs"
-        },
-        "status": "ready"
+        "supported_languages": sorted({lang.value for lang in parser.supported_extensions.values()}),
+        "file_extensions": {ext: lang.value for ext, lang in parser.supported_extensions.items()},
+        "tree_sitter_parsers": list(parser.parsers.keys()),
+        "tree_sitter_available": bool(parser.parsers),
     }
+
+
+@app.get("/")
+def root():
+    return {
+        "message": "AI CodeCompass API",
+        "version": VERSION,
+        "endpoints": ["/health", "/analyze", "/analyze-zip", "/question", "/parse-files",
+                      "/supported-languages", "/docs"],
+    }
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,
-        log_level="info"
-    )
+    uvicorn.run("api.main:app", host="127.0.0.1", port=8000, reload=True)

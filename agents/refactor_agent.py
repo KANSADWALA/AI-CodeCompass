@@ -1,31 +1,33 @@
-from typing import Dict, Any, List
-from langchain_community.llms import Ollama
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema import HumanMessage, SystemMessage
 import logging
+from typing import Any, Dict, List, Optional
+
+from core.llm import make_llm
+from core.ranking import more, top
+from core.graph_workflow import is_test_path
+from core.static_analysis import SEVERITY_ORDER, run_static_analysis
+
+MAX_PROMPT_FINDINGS = 40
 
 logger = logging.getLogger(__name__)
 
 class RefactorAgent:
-    def __init__(self, model_name: str = "llama2"):
-        # Updated to use Ollama instead of ChatOpenAI
-        self.llm = Ollama(model=model_name, temperature=0.1)
+    def __init__(self, model_name: Optional[str] = None):
+        self.llm = make_llm(model_name)
     
-    def analyze_code(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> str:
-        """Analyze code and suggest refactoring improvements"""
+    def analyze_code(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Run real analyzers + structural heuristics, then have the LLM rank and explain the findings.
+
+        Returns {"report": str, "findings": [...], "tools": {...}}; findings survive even if the LLM fails.
+        """
+        analysis = run_static_analysis(code_files)
+        issues = self._identify_code_issues(code_files, parsed_data)
         try:
-            # Analyze code quality issues
-            issues = self._identify_code_issues(code_files, parsed_data)
-            
-            # Generate refactoring suggestions
-            suggestions = self._generate_refactor_suggestions(issues, code_files)
-            
-            return suggestions
-            
-        except Exception as e:
-            logger.error(f"Error analyzing code: {e}")
-            return f"Error analyzing code: {e}"
-    
+            report = self._generate_refactor_suggestions(issues, code_files, analysis)
+        except Exception as e:  # e.g. Ollama down: still hand back the measured findings
+            logger.error(f"Error generating refactor report: {e}")
+            report = f"Could not generate the written report ({e}). The analyzer findings are listed below."
+        return {"report": report, "findings": analysis["findings"], "tools": analysis["tools"]}
+
     def _identify_code_issues(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> Dict[str, List]:
         """Identify potential code quality issues"""
         issues = {
@@ -39,9 +41,15 @@ class RefactorAgent:
         }
         
         for file_path, data in parsed_data.items():
-            if isinstance(data, dict) and "error" not in data:
+            if isinstance(data, dict) and not data.get("error"):
+                has_docstrings = data.get("language") == "python"
+                # Functions plus class methods (named Class.method)
+                callables = list(data.get("functions", []))
+                for cls in data.get("classes", []):
+                    callables += [{**m, "name": f"{cls['name']}.{m['name']}"} for m in cls.get("methods", [])]
+
                 # Check for long functions (>50 lines)
-                for func in data.get("functions", []):
+                for func in callables:
                     if func.get("line_end", 0) - func.get("line_start", 0) > 50:
                         issues["long_functions"].append({
                             "file": file_path,
@@ -49,8 +57,8 @@ class RefactorAgent:
                             "lines": func.get("line_end", 0) - func.get("line_start", 0)
                         })
                     
-                    # Check for missing docstrings
-                    if not func.get("docstring"):
+                    # Check for missing docstrings (only the Python parser extracts docstrings)
+                    if has_docstrings and not func.get("docstring"):
                         issues["missing_docs"].append({
                             "file": file_path,
                             "function": func["name"],
@@ -75,7 +83,7 @@ class RefactorAgent:
                         })
                     
                     # Check for missing class docstrings
-                    if not cls.get("docstring"):
+                    if has_docstrings and not cls.get("docstring"):
                         issues["missing_docs"].append({
                             "file": file_path,
                             "class": cls["name"],
@@ -87,96 +95,114 @@ class RefactorAgent:
         
         return issues
     
-    def _check_duplicate_code(self, code_files: Dict[str, str], issues: Dict[str, List]):
-        """Simple duplicate code detection"""
-        file_lines = {}
-        
+    def _check_duplicate_code(self, code_files: Dict[str, str], issues: Dict[str, List], window: int = 5):
+        """Find 5-line blocks (stripped, >100 chars) that appear in more than one file. One hit per file pair."""
+        first_seen = {}  # block -> file it first appeared in
+        reported = set()
         for file_path, content in code_files.items():
             lines = [line.strip() for line in content.split('\n') if line.strip()]
-            file_lines[file_path] = lines
-        
-        # Look for identical functions or blocks (simplified)
-        for file1, lines1 in file_lines.items():
-            for file2, lines2 in file_lines.items():
-                if file1 != file2:
-                    # Check for similar line sequences
-                    for i in range(len(lines1) - 5):
-                        chunk1 = lines1[i:i+5]
-                        for j in range(len(lines2) - 5):
-                            chunk2 = lines2[j:j+5]
-                            if chunk1 == chunk2 and len('\n'.join(chunk1)) > 100:
-                                issues["duplicate_code"].append({
-                                    "file1": file1,
-                                    "file2": file2,
-                                    "lines": 5,
-                                    "content_preview": chunk1[0][:50] + "..."
-                                })
-                                break
-    
-    def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str]) -> str:
-        """Generate refactoring suggestions based on identified issues"""
-        prompt = f"""
-        You are a senior software engineer and code quality expert. Provide practical, actionable refactoring advice.
-        
-        Analyze the following code quality issues and provide specific refactoring suggestions:
+            for i in range(len(lines) - window + 1):
+                block = "\n".join(lines[i:i + window])
+                if len(block) <= 100:
+                    continue
+                other = first_seen.setdefault(block, file_path)
+                pair = tuple(sorted((other, file_path)))
+                if other != file_path and pair not in reported:
+                    reported.add(pair)
+                    issues["duplicate_code"].append({
+                        "file1": pair[0],
+                        "file2": pair[1],
+                        "lines": window,
+                        "content_preview": lines[i][:50] + "..."
+                    })
 
-        **Long Functions (>50 lines):**
-        {self._format_issues(issues['long_functions'])}
+    def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str],
+                                       analysis: Dict[str, Any]) -> str:
+        """Ask the LLM to prioritise and explain measured findings (it must not invent new ones)."""
+        # The project's own code first (most severe first), then tests, docs and examples
+        findings = sorted(analysis["findings"], key=lambda f: (_is_peripheral(f["file"]),
+                                                               SEVERITY_ORDER.get(f["severity"], 3)))
+        tool_status = "\n".join(
+            f"- {name}: {info['status']}" + (f" ({info['findings']} findings)" if "findings" in info
+                                              else f" ({info.get('reason')})")
+            for name, info in analysis["tools"].items())
+        counts = {sev: sum(f["severity"] == sev for f in findings) for sev in ("high", "medium", "low")}
+        listed = "\n".join(
+            f"- [{f['severity']}] {f['tool']} {f['rule']} at {f['file']}{':' + str(f['line']) if f['line'] else ''}: "
+            f"{f['message']}" for f in findings[:MAX_PROMPT_FINDINGS]) or "None"
+        more = f"\n(... {len(findings) - MAX_PROMPT_FINDINGS} more lower-priority findings not shown)" \
+            if len(findings) > MAX_PROMPT_FINDINGS else ""
 
-        **Large Classes (>500 lines):**
-        {self._format_issues(issues['large_classes'])}
+        prompt = f"""You are a senior software engineer reviewing a codebase. Below are MEASURED findings from static
+analysis tools plus structural checks. Turn them into a prioritized, actionable refactoring plan.
 
-        **Complex Functions (>5 parameters):**
-        {self._format_issues(issues['complex_functions'])}
+**Analyzer status:**
+{tool_status}
 
-        **Missing Documentation:**
-        {self._format_issues(issues['missing_docs'])}
+**Analyzer findings** ({counts['high']} high, {counts['medium']} medium, {counts['low']} low), most severe first:
+{listed}{more}
 
-        **Potential Duplicate Code:**
-        {self._format_issues(issues['duplicate_code'])}
+**Structural checks:**
+Long functions (>50 lines):
+{self._format_issues(issues['long_functions'])}
 
-        **Project Overview:**
-        - Total files: {len(code_files)}
-        - Languages detected: {self._get_languages(code_files)}
+Large classes (>500 lines):
+{self._format_issues(issues['large_classes'])}
 
-        Please provide:
-        1. **Priority Issues**: Most critical issues to address first
-        2. **Specific Refactoring Suggestions**: Concrete steps for each issue type
-        3. **Code Quality Improvements**: General recommendations
-        4. **Architecture Recommendations**: High-level structural improvements
-        5. **Best Practices**: Coding standards and patterns to adopt
+Functions with >5 parameters:
+{self._format_issues(issues['complex_functions'])}
 
-        Format the response clearly with actionable recommendations.
-        """
-        
-        # Updated to use Ollama's direct invoke method
-        response = self.llm.invoke(prompt)
-        return response
-    
+Duplicate code blocks:
+{self._format_issues(issues['duplicate_code'])}
+
+Missing docstrings: {len(issues['missing_docs'])} functions/classes
+
+**Project:** {len(code_files)} files; languages: {self._get_languages(code_files)}
+
+Write:
+1. **Fix first**: security issues and real bugs (high severity), each with why it matters and the concrete fix.
+2. **Refactor next**: complexity and structure problems, with a specific plan (what to extract or split).
+3. **Clean up**: dead code and style items, grouped rather than listed one by one.
+4. **Overall assessment**: two or three sentences on code health.
+
+Rules: cite every issue as `file:line`. Only discuss issues that appear above; do not invent new ones.
+Dead-code findings can be false positives (code used dynamically or by frameworks), so say "verify before deleting".
+"""
+        return self.llm.invoke(prompt)
+
     def _format_issues(self, issues: List[Dict]) -> str:
         """Format issues for display in prompt"""
         if not issues:
             return "None found"
         
         lines = []
-        for issue in issues[:10]:  # Limit to first 10 issues
-            if "function" in issue:
-                lines.append(f"- {issue['file']}: {issue['function']} ({issue.get('lines', 'N/A')} lines)")
-            elif "class" in issue:
-                lines.append(f"- {issue['file']}: {issue['class']} ({issue.get('lines', 'N/A')} lines)")
+        worst, left = top(issues, 10, key=lambda i: i.get("lines") or i.get("parameter_count") or 0)
+        for issue in worst:
+            name = issue.get("function") or issue.get("class")
+            if name:
+                detail = (f"{issue['lines']} lines" if "lines" in issue
+                          else f"{issue['parameter_count']} parameters" if "parameter_count" in issue
+                          else f"no docstring ({issue.get('type')})")
+                lines.append(f"- {issue['file']}: {name} ({detail})")
             elif "file1" in issue:
                 lines.append(f"- Duplicate between {issue['file1']} and {issue['file2']}")
             else:
                 lines.append(f"- {issue}")
-        
-        return "\n".join(lines)
+        return "\n".join(lines) + more(left, "of these")
     
     def _get_languages(self, code_files: Dict[str, str]) -> str:
         """Get list of programming languages in the codebase"""
         extensions = set()
-        for file_path in code_files.keys():
+        for file_path in code_files:
             if '.' in file_path:
                 ext = file_path.split('.')[-1]
                 extensions.add(ext)
         
         return ", ".join(sorted(extensions))
+
+
+def _is_peripheral(path: str) -> bool:
+    """Tests, docs and example code: real findings, but rarely what to fix first."""
+    parts = path.replace("\\", "/").lower().split("/")
+    return is_test_path(path) or any(p.startswith(("doc", "example", "sample", "demo", "tutorial", "bench"))
+                                     for p in parts[:-1])

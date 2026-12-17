@@ -1,0 +1,22 @@
+[
+  {"id": "test-path", "question": "Which function decides whether a file is a test file, and where is it defined?",
+   "expect_files": ["core/graph_workflow.py"], "expect_facts": [["is_test_path"]]},
+  {"id": "url-validation", "question": "How are GitHub URLs validated before anything is downloaded?",
+   "expect_files": ["agents/code_fetcher.py"], "expect_facts": [["parse_github_url"], ["github.com"]]},
+  {"id": "no-tools", "question": "What happens when the Ollama model does not support tool calling?",
+   "expect_files": ["agents/qa_agent.py"], "expect_facts": [["rag", "retrieval"], ["fallback", "falls back", "fall back"]]},
+  {"id": "analyzers", "question": "Which static analysis tools does the refactor agent run?",
+   "expect_files": ["core/static_analysis.py"], "expect_facts": [["ruff"], ["radon"], ["bandit"], ["vulture"]]},
+  {"id": "stale-fix", "question": "How does the API avoid applying a fix to a file that changed after the fix was proposed?",
+   "expect_files": ["api/main.py"], "expect_facts": [["sha", "hash"], ["409", "changed since", "stale"]]},
+  {"id": "max-steps", "question": "Where is the maximum number of agent tool-calling rounds configured?",
+   "expect_files": ["agents/qa_agent.py"], "expect_facts": [["AGENT_MAX_STEPS", "max_steps"]]},
+  {"id": "memory-store", "question": "Where does CodeCompass store its long-term memory?",
+   "expect_files": ["core/memory.py"], "expect_facts": [["sqlite"], ["codecompass.db", "CODECOMPASS_DB"]]},
+  {"id": "planner-fallback", "question": "What does the planner do when the LLM returns invalid JSON for the plan?",
+   "expect_files": ["agents/planner_agent.py"], "expect_facts": [["keyword"]]},
+  {"id": "zip-limits", "question": "How are uploaded zip files protected against oversized content?",
+   "expect_files": ["agents/code_fetcher.py", "api/main.py"], "expect_facts": [["MAX_UPLOAD_MB", "size", "MB"]]},
+  {"id": "verifier-citations", "question": "How does the answer self-check decide that a file:line citation is invalid?",
+   "expect_files": ["core/verifier.py"], "expect_facts": [["line"], ["exist", "lines"]]}
+]

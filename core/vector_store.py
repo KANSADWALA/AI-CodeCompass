@@ -1,181 +1,125 @@
-import os
-import torch
-import pickle
+import hashlib
 import logging
-from typing import List, Dict, Any
+import os
+import threading
+from typing import List, Mapping, Optional
+
 from langchain_community.vectorstores import FAISS
-from langchain.schema import Document
-from sentence_transformers import SentenceTransformer
+from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+
+from core.file_store import FileStore
 
 logger = logging.getLogger(__name__)
+EMBED_BATCH = 2000   # chunks embedded per batch while indexing
+
+
+def repo_fingerprint(code_files: Mapping[str, str]) -> str:
+    """Stable hash of a repo's contents, used to tell whether the index belongs to this repo."""
+    if isinstance(code_files, FileStore):
+        return code_files.repo_id  # cached by the store; re-hashing a big repo on every search would be slow
+    h = hashlib.sha256()
+    for path in sorted(code_files):
+        h.update(path.encode("utf-8", "replace"))
+        h.update(b"\0")
+        h.update(code_files[path].encode("utf-8", "replace"))
+        h.update(b"\0")
+    return h.hexdigest()
+
 
 class CodeVectorStore:
-    def __init__(
-        self,
-        embedding_model: str = "sentence-transformers",
-        model_name: str = "microsoft/codebert-base",
-        device: str = "cuda"  # or "cpu"
-    ):
-        self.embedding_model = embedding_model
-        self.model_name = model_name
+    """FAISS index over the chunks of ONE repository at a time.
+
+    ponytail: single index + lock, so analyzing repo B replaces repo A's index.
+    Fine for a local single-user tool; keep a dict of indexes keyed by fingerprint if it ever serves many users.
+    """
+
+    def __init__(self, model_name: Optional[str] = None, device: Optional[str] = None):
+        self.model_name = model_name or os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
         self.device = device
-        self.embeddings = self._init_embeddings()
+        self._embeddings = None  # loaded on first use so the API starts fast
         self.vector_store = None
-        self.documents = []
+        self.count = 0
+        self.files: Optional[Mapping[str, str]] = None  # chunk text is read back from here, not kept in RAM
+        self.repo_key: Optional[str] = None
+        self._lock = threading.Lock()
 
-    def _init_embeddings(self):
-        """Initialize embedding model"""
-        if self.embedding_model == "sentence-transformers":
-            return HuggingFaceEmbeddingWrapper(self.model_name, self.device)
+    @property
+    def embeddings(self):
+        if self._embeddings is None:
+            self._embeddings = HuggingFaceEmbeddingWrapper(self.model_name, self.device)
+        return self._embeddings
+
+    def ensure_index(self, code_files: Mapping[str, str], chunker, detect_language) -> int:
+        """Build the index for this repo unless it is already the one loaded. Returns the chunk count.
+
+        Files are streamed and embedded a batch at a time. Chunks with line numbers are stored without their
+        text (it is read back from the files on a hit), so memory holds the vectors, not a second copy of
+        the repo."""
+        key = repo_fingerprint(code_files)
+        with self._lock:
+            if key == self.repo_key and self.has_embeddings():
+                return self.count
+            self.clear()
+            batch, count, store = [], 0, None
+            for path, content in code_files.items():
+                batch.extend(chunker.create_code_chunks(content, path, detect_language(path)))
+                if len(batch) >= EMBED_BATCH:
+                    store, count, batch = self._add(store, batch), count + len(batch), []
+            if batch:
+                store, count = self._add(store, batch), count + len(batch)
+            if store is not None:
+                self.vector_store, self.count, self.files, self.repo_key = store, count, code_files, key
+            logger.info(f"Indexed {count} chunks")
+            return count
+
+    def _add(self, store, docs: List[Document]):
+        """Embed one batch, then drop the chunk text from the docstore (read back from the files on a hit)."""
+        texts = [d.page_content for d in docs]
+        pairs = list(zip(texts, self.embeddings.embed_documents(texts), strict=True))
+        metas = [d.metadata for d in docs]
+        if store is None:
+            store = FAISS.from_embeddings(pairs, self.embeddings, metadatas=metas)
         else:
-            raise ValueError(f"Unsupported embedding model: {self.embedding_model}")
-
-    def add_documents(self, documents: List[Document]):
-        """Add documents to vector store"""
-        try:
-            if self.vector_store is None:
-                self.vector_store = FAISS.from_documents(documents, self.embeddings)
-            else:
-                self.vector_store.add_documents(documents)
-
-            self.documents.extend(documents)
-            logger.info(f"Added {len(documents)} documents to vector store")
-
-        except Exception as e:
-            logger.error(f"Error adding documents to vector store: {e}")
-            raise
+            store.add_embeddings(pairs, metadatas=metas)
+        for doc_id in list(store.index_to_docstore_id.values())[-len(docs):]:
+            doc = store.docstore.search(doc_id)
+            if doc.metadata.get("start_line"):
+                doc.page_content = ""
+        return store
 
     def similarity_search(self, query: str, k: int = 5) -> List[Document]:
-        """Search for similar documents"""
         if self.vector_store is None:
             return []
-        try:
-            return self.vector_store.similarity_search(query, k=k)
-        except Exception as e:
-            logger.error(f"Error in similarity search: {e}")
-            return []
-
-    def save(self, path: str):
-        """Save vector store to disk"""
-        try:
-            if self.vector_store:
-                self.vector_store.save_local(path)
-                with open(f"{path}/documents.pkl", "wb") as f:
-                    pickle.dump(self.documents, f)
-                logger.info(f"Vector store saved to {path}")
-        except Exception as e:
-            logger.error(f"Error saving vector store: {e}")
-
-    def load(self, path: str):
-        """Load vector store from disk"""
-        try:
-            if os.path.exists(path):
-                self.vector_store = FAISS.load_local(path, self.embeddings, allow_dangerous_deserialization=True)
-                with open(f"{path}/documents.pkl", "rb") as f:
-                    self.documents = pickle.load(f)
-                logger.info(f"Vector store loaded from {path}")
-        except Exception as e:
-            logger.error(f"Error loading vector store: {e}")
+        docs = self.vector_store.similarity_search(query, k=k)
+        out = []
+        for d in docs:
+            m = d.metadata
+            text = d.page_content
+            if not text and self.files is not None and m.get("file_path") in self.files:
+                lines = self.files[m["file_path"]].splitlines()
+                text = "\n".join(lines[m["start_line"] - 1: m.get("end_line") or m["start_line"]])
+            out.append(Document(page_content=text, metadata=dict(m)))
+        return out
 
     def has_embeddings(self) -> bool:
-        """Check if vector store has any embeddings loaded"""
-        return self.vector_store is not None and len(self.documents) > 0
-
-    def _normalize_parsed_info(self, parsed_info: Any) -> Dict[str, Any]:
-        """Normalize parsed info to consistent dictionary format"""
-        if hasattr(parsed_info, '__dict__'):
-            return vars(parsed_info)
-        elif isinstance(parsed_info, dict):
-            return {
-                "language": parsed_info.get("language", "unknown"),
-                "functions": parsed_info.get("functions", []),
-                "classes": parsed_info.get("classes", []),
-                "lines": parsed_info.get("lines", 0),
-                "imports": parsed_info.get("imports", []),
-                "variables": parsed_info.get("variables", []),
-                "exports": parsed_info.get("exports", []),
-                "size": parsed_info.get("size", 0)
-            }
-        else:
-            return {
-                "language": "unknown",
-                "functions": [],
-                "classes": [],
-                "lines": 0,
-                "imports": [],
-                "variables": [],
-                "exports": [],
-                "size": 0
-            }
-
-    def load_cached_embeddings(self, code_files: Dict[str, str], parsed_code: Dict[str, Any]):
-        """Load embeddings from cached data if vector store is empty"""
-        try:
-            if self.has_embeddings() and self.documents:
-                logger.info("Vector store already has embeddings, skipping reload")
-                return
-
-            logger.info("Recreating vector store from cached code files")
-
-            documents = []
-            for file_path, content in code_files.items():
-                metadata = {
-                    "source": file_path,
-                    "type": "code_file"
-                }
-
-                if parsed_code and file_path in parsed_code:
-                    parsed_info = parsed_code[file_path]
-                    parsed_dict = self._normalize_parsed_info(parsed_info)
-
-                    metadata.update({
-                        "language": parsed_dict["language"],
-                        "functions": len(parsed_dict["functions"]),
-                        "classes": len(parsed_dict["classes"]),
-                        "lines": parsed_dict["lines"]
-                    })
-
-                doc = Document(
-                    page_content=content,
-                    metadata=metadata
-                )
-                documents.append(doc)
-
-            if documents:
-                self.add_documents(documents)
-                logger.info(f"Successfully recreated vector store with {len(documents)} documents")
-            else:
-                logger.warning("No documents to recreate vector store")
-
-        except Exception as e:
-            logger.error(f"Error loading cached embeddings: {e}")
-            raise
+        return self.vector_store is not None and self.count > 0
 
     def clear(self):
-        """Clear the vector store and documents"""
         self.vector_store = None
-        self.documents = []
-        logger.info("Vector store cleared")
+        self.count = 0
+        self.files = None
+        self.repo_key = None
 
-    def get_stats(self) -> Dict[str, Any]:
-        """Get vector store statistics"""
-        return {
-            "has_embeddings": self.has_embeddings(),
-            "document_count": len(self.documents),
-            "embedding_model": self.model_name,
-            "device": self.device
-        }
 
-class HuggingFaceEmbeddingWrapper:
-    """Adapter class to use sentence-transformers with LangChain-style interface"""
+class HuggingFaceEmbeddingWrapper(Embeddings):
+    """Adapter so sentence-transformers works with LangChain's embeddings interface"""
 
-    def __init__(self, model_name: str, device: str = None):
-        # Dynamically choose device: 'cuda' if available, else 'cpu'
-        if device is None:
-            self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        else:
-            self.device = device
+    def __init__(self, model_name: str, device: Optional[str] = None):
+        import torch
+        from sentence_transformers import SentenceTransformer
 
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.model = SentenceTransformer(model_name, device=self.device)
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
@@ -183,7 +127,3 @@ class HuggingFaceEmbeddingWrapper:
 
     def embed_query(self, text: str) -> List[float]:
         return self.model.encode([text], convert_to_numpy=True)[0].tolist()
-
-    def __call__(self, texts: List[str]) -> List[List[float]]:
-        """Support direct call style"""
-        return self.embed_documents(texts)
