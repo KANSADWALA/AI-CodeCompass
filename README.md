@@ -140,6 +140,7 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | `OLLAMA_AGENT_MODEL` | `OLLAMA_MODEL` | Model for the Q&A agent (must support tool calling) |
 | `OLLAMA_NUM_CTX` | `8192` | Context window for the Q&A agent |
 | `AGENT_MAX_STEPS` | `8` | Max tool-calling rounds per question |
+| `AGENT_MAX_REVISIONS` | `1` | Times the Q&A agent may revise an answer that fails its self-check |
 | `ANALYZER_TIMEOUT` | `120` | Per-tool timeout for the Refactor analyzers, in seconds |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
 | `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
@@ -159,6 +160,8 @@ Q&A is a tool-calling agent built with LangGraph, not a single prompt. It explor
 | `list_files` / `read_file` | Browse and read code with line numbers |
 
 Safeguards: tools are read-only and work on the analyzed files only (no disk or network access), outputs are size-capped, older tool results are shortened to fit small context windows, repeated calls are flagged, bad calls come back as errors the model can correct, and a step budget (`AGENT_MAX_STEPS`) forces a final answer. The response lists the agent's steps and the files it looked at. Models without tool support (e.g. llama2) automatically fall back to one-shot retrieval. Small models (3B) work but explore less carefully; `qwen2.5-coder:7b` or `llama3.1:8b` give better answers.
+
+**Self-check.** Before an answer is returned, a deterministic verifier (no LLM, so it can't hallucinate) checks every reference in it against the repository: cited `path:line` locations must exist and be inside the file, mentioned files must exist, and backticked function / class names must appear in the code. If something doesn't match, the agent gets the list of problems (with "did you mean" suggestions) and revises its answer using the tools, up to `AGENT_MAX_REVISIONS` times. If a revision is worse, the better attempt is kept. The response carries `verification.status` (`passed`, `revised` or `failed`) plus the problems found, and the UI shows a warning when an answer could not be verified. Softer signals, like citing lines the agent never looked at or a code block that doesn't match the repo, are reported as notes.
 
 After any analysis, `POST /question` asks follow-up questions about the same repo.
 

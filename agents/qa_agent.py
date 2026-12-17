@@ -20,12 +20,14 @@ from langgraph.graph.message import add_messages
 
 from core.llm import make_chat_llm, make_llm
 from core.repo_tools import RepoIndex, build_tools
+from core.verifier import AnswerVerifier, feedback_message, summarize
 
 logger = logging.getLogger(__name__)
 
 MAX_CALLS_PER_TURN = 5      # tool calls executed from a single model reply
 KEEP_RECENT_TOOL_RESULTS = 4  # older tool results are shortened to save context
 OLD_RESULT_CHARS = 600
+REVISION_STEPS = 3          # extra tool rounds granted for each revision after a failed self-check
 
 SYSTEM_PROMPT = """You are AI CodeCompass, an expert software engineer answering questions about ONE code repository.
 You cannot see the code directly. Use the tools to explore it:
@@ -56,22 +58,28 @@ _LOCATION = re.compile(r"([\w./-]+\.\w+):(\d+)")
 class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add_messages]
     steps: int
+    budget: int       # max tool rounds; grows when a revision is requested
+    revisions: int
     trace: Annotated[List[Dict[str, Any]], operator.add]
+    checks: Annotated[List[Any], operator.add]  # (answer, verification result) per attempt
 
 
 class QAAgent:
-    def __init__(self, model_name: Optional[str] = None, max_steps: Optional[int] = None):
+    def __init__(self, model_name: Optional[str] = None, max_steps: Optional[int] = None,
+                 max_revisions: Optional[int] = None):
         self.chat = make_chat_llm(model_name)   # tool-calling agent
         self.llm = make_llm(model_name)         # fallback RAG answers
         self.max_steps = max_steps or int(os.getenv("AGENT_MAX_STEPS", "8"))
+        self.max_revisions = int(os.getenv("AGENT_MAX_REVISIONS", "1")) if max_revisions is None else max_revisions
 
     # ---------- public ----------
 
     def answer_question(self, question: str, repo: RepoIndex, extra_context: Optional[str] = None) -> Dict[str, Any]:
-        """Returns {"answer", "sources", "steps", "mode"}."""
+        """Returns {"answer", "sources", "steps", "mode", "verification"}."""
         question = (question or "").strip()
         if not question:
-            return {"answer": "Please enter a question.", "sources": [], "steps": [], "mode": "none"}
+            return {"answer": "Please enter a question.", "sources": [], "steps": [], "mode": "none",
+                    "verification": {"status": "skipped"}}
         if extra_context:
             question += f"\n\nAdditional context from the user:\n{extra_context}"
         try:
@@ -80,9 +88,16 @@ class QAAgent:
             if not _TOOL_UNSUPPORTED.search(str(e)):
                 raise
             logger.warning(f"Model cannot call tools ({e}); falling back to retrieval-only answer")
-            result = self._rag_answer(question, repo)
+            result = self._verify_once(self._rag_answer(question, repo), repo)
             result["mode"] = "rag (model has no tool support; use e.g. qwen2.5 or llama3.1)"
             return result
+
+    def _verify_once(self, result: Dict[str, Any], repo: RepoIndex) -> Dict[str, Any]:
+        """Verification record for answers that don't go through the revise loop (fallbacks)."""
+        if result.get("sources") or result["answer"]:
+            check = AnswerVerifier(repo).verify(result["answer"], result.get("sources", []))
+            result["verification"] = summarize([(result["answer"], check)], revisions=0)
+        return result
 
     # ---------- agent loop ----------
 
@@ -90,6 +105,7 @@ class QAAgent:
         tools = {t.name: t for t in build_tools(repo)}
         model = self.chat.bind_tools(list(tools.values()))
         cache: Dict[str, str] = {}
+        verifier = AnswerVerifier(repo)
 
         def agent_node(state: AgentState):
             reply = model.invoke(_compact_history(state["messages"]))
@@ -117,38 +133,63 @@ class QAAgent:
             reply = self.chat.invoke(_compact_history(state["messages"] + pending) + [HumanMessage(FINALIZE_PROMPT)])
             return {"messages": pending + [reply]}
 
+        def verify_node(state: AgentState):
+            answer = _text(state["messages"][-1]).strip()
+            if not answer:
+                return {}
+            seen = [loc for step in state["trace"] for loc in step.get("locations", [])]
+            check = verifier.verify(answer, seen)
+            update = {"checks": [(answer, check)]}
+            if not check["ok"] and state["revisions"] < self.max_revisions:
+                logger.info(f"Self-check failed ({len(check['errors'])} errors); asking for a revision")
+                update.update(messages=[HumanMessage(feedback_message(check))],
+                              revisions=state["revisions"] + 1, budget=state["budget"] + REVISION_STEPS)
+            return update
+
         def route(state: AgentState):
             last = state["messages"][-1]
             if not getattr(last, "tool_calls", None):
-                return END
-            return "tools" if state["steps"] < self.max_steps else "finalize"
+                return "verify"
+            return "tools" if state["steps"] < state["budget"] else "finalize"
+
+        def after_verify(state: AgentState):
+            # verify_node appends a HumanMessage only when it wants another attempt
+            return "agent" if isinstance(state["messages"][-1], HumanMessage) else END
 
         graph = StateGraph(AgentState)
         graph.add_node("agent", agent_node)
         graph.add_node("tools", tools_node)
         graph.add_node("finalize", finalize_node)
+        graph.add_node("verify", verify_node)
         graph.set_entry_point("agent")
-        graph.add_conditional_edges("agent", route, {"tools": "tools", "finalize": "finalize", END: END})
+        graph.add_conditional_edges("agent", route, {"tools": "tools", "finalize": "finalize", "verify": "verify"})
         graph.add_edge("tools", "agent")
-        graph.add_edge("finalize", END)
+        graph.add_edge("finalize", "verify")
+        graph.add_conditional_edges("verify", after_verify, {"agent": "agent", END: END})
 
         sample = sorted(repo.code_files)[:40]
         system = SYSTEM_PROMPT.format(n_files=len(repo.code_files), file_sample="\n".join(f"- {p}" for p in sample)
                                       + ("\n- ..." if len(repo.code_files) > 40 else ""))
+        max_rounds = self.max_steps + self.max_revisions * REVISION_STEPS
         final = graph.compile().invoke(
-            {"messages": [SystemMessage(system), HumanMessage(question)], "steps": 0, "trace": []},
-            # each round trip is 2 graph steps; leave headroom for finalize
-            {"recursion_limit": 2 * self.max_steps + 6},
+            {"messages": [SystemMessage(system), HumanMessage(question)], "steps": 0, "budget": self.max_steps,
+             "revisions": 0, "trace": [], "checks": []},
+            # each tool round trip is 2 graph steps, plus verify/finalize/revision steps
+            {"recursion_limit": 2 * max_rounds + 4 * (self.max_revisions + 1) + 6},
         )
 
-        answer = _text(final["messages"][-1]).strip()
-        if not answer:
+        checks = final["checks"]
+        if not checks:
             logger.warning("Agent produced an empty answer; falling back to retrieval-only answer")
-            result = self._rag_answer(question, repo)
+            result = self._verify_once(self._rag_answer(question, repo), repo)
             result.update(steps=final["trace"], mode="rag (agent returned no answer)")
             return result
-        return {"answer": answer, "sources": _collect_sources(final["trace"], repo),
-                "steps": final["trace"], "mode": "agent"}
+        # A revision can make things worse: keep the attempt with the fewest errors (latest on ties)
+        best = min(range(len(checks)), key=lambda i: (len(checks[i][1]["errors"]), -i))
+        verification = summarize(checks[:best + 1], revisions=best)
+        verification["attempts"] = len(checks)
+        return {"answer": checks[best][0], "sources": _collect_sources(final["trace"], repo),
+                "steps": final["trace"], "mode": "agent", "verification": verification}
 
     # ---------- fallback: one-shot retrieval ----------
 

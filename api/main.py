@@ -81,6 +81,7 @@ class AnalyzeResponse(BaseModel):
     sources: List[Dict[str, Any]] = []
     steps: List[Dict[str, Any]] = []  # qa: the agent's tool calls, in order
     findings: List[Dict[str, Any]] = []  # refactor: static-analysis findings, most severe first
+    verification: Dict[str, Any] = {}    # qa: self-check of the answer against the repo
     metadata: Dict[str, Any] = {}
     statistics: Optional[Dict[str, Any]] = None
     processing_time: float
@@ -99,6 +100,7 @@ class QuestionResponse(BaseModel):
     sources: List[Dict[str, Any]] = []
     steps: List[Dict[str, Any]] = []
     mode: str = "agent"
+    verification: Dict[str, Any] = {}
 
 
 class HealthResponse(BaseModel):
@@ -142,6 +144,7 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             sources=result.qa_sources,
             steps=result.qa_steps,
             findings=result.refactor_findings,
+            verification=result.qa_verification,
             metadata={
                 "messages": result.messages,
                 "skipped_large_files": result.skipped_large_files,

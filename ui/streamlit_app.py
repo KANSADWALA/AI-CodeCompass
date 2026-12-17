@@ -55,6 +55,19 @@ def render_result(data):
     st.markdown(f"### 🧠 {data.get('task_type', 'Task').capitalize()} Result")
     st.markdown(data["result"])
 
+    check = data.get("verification") or {}
+    if check.get("status") in ("passed", "revised"):
+        note = " after a revision" if check["status"] == "revised" else ""
+        st.success(f"✅ Self-check passed{note}: {check.get('checked', 0)} file, line and symbol references "
+                   f"verified against the code.")
+    elif check.get("status") == "failed":
+        st.warning("⚠️ Self-check found references that don't match the code. Treat these parts with care:\n\n"
+                   + "\n".join(f"- {e}" for e in check.get("errors", [])))
+    if check.get("warnings"):
+        with st.expander(f"🔎 Self-check notes ({len(check['warnings'])})"):
+            for w in check["warnings"]:
+                st.write(f"• {w}")
+
     if data.get("sources"):
         with st.expander("📚 Sources used"):
             for src in data["sources"]:

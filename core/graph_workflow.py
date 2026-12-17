@@ -34,6 +34,7 @@ class CodeCompassState(BaseModel):
     qa_response: Optional[str] = None
     qa_sources: List[Dict[str, Any]] = []
     qa_steps: List[Dict[str, Any]] = []
+    qa_verification: Dict[str, Any] = {}
     refactor_suggestions: Optional[str] = None
     refactor_findings: List[Dict[str, Any]] = []
     analyzer_status: Dict[str, Any] = {}
@@ -120,9 +121,12 @@ class CodeCompassWorkflow:
             return {"qa_response": "Please enter a question.", "messages": state.messages}
         result = self.agents["qa"].answer_question(state.user_query, self.repo_index(state))
         tools_used = sorted({step["tool"] for step in result["steps"]})
+        check = result.get("verification", {})
         return {"qa_response": result["answer"], "qa_sources": result["sources"], "qa_steps": result["steps"],
+                "qa_verification": check,
                 "messages": state.messages + [f"Question answered ({result['mode']}, {len(result['steps'])} tool "
-                                              f"calls{': ' + ', '.join(tools_used) if tools_used else ''})"]}
+                                              f"calls{': ' + ', '.join(tools_used) if tools_used else ''}; "
+                                              f"self-check {check.get('status', 'skipped')})"]}
 
     def repo_index(self, state: CodeCompassState) -> RepoIndex:
         return RepoIndex(state.code_files, state.parsed_code, vector_store=self.agents["vector_store"],
