@@ -182,3 +182,12 @@ def test_qa_agent_through_api(client):
     # follow-up question reuses the analyzed repo
     follow = client.post("/question", json={"question": "and again?"}).json()
     assert follow["mode"] == "agent" and follow["steps"][0]["tool"] == "get_symbol"
+
+
+def test_refactor_returns_findings(client):
+    body = client.post("/analyze", json={"task_type": "refactor",
+                                         "code_files": {"m.py": "import os\n\ndef f():\n    return y\n"}}).json()
+    assert body["success"] and body["result"] == "fake answer"
+    assert set(body["metadata"]["analyzers"]) == {"ruff", "radon", "bandit", "vulture"}
+    if body["metadata"]["analyzers"]["ruff"]["status"] == "ok":
+        assert {"F401", "F821"} <= {f["rule"] for f in body["findings"]}

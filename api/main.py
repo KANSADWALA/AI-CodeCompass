@@ -80,6 +80,7 @@ class AnalyzeResponse(BaseModel):
     result: str
     sources: List[Dict[str, Any]] = []
     steps: List[Dict[str, Any]] = []  # qa: the agent's tool calls, in order
+    findings: List[Dict[str, Any]] = []  # refactor: static-analysis findings, most severe first
     metadata: Dict[str, Any] = {}
     statistics: Optional[Dict[str, Any]] = None
     processing_time: float
@@ -140,9 +141,11 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             result=output,
             sources=result.qa_sources,
             steps=result.qa_steps,
+            findings=result.refactor_findings,
             metadata={
                 "messages": result.messages,
                 "skipped_large_files": result.skipped_large_files,
+                "analyzers": result.analyzer_status,
                 "repo_info": {"url": request.repo_url, "max_files": request.max_files,
                               "include_tests": request.include_tests},
             },
@@ -202,7 +205,7 @@ def analyze_zip(
     try:
         code_files, skipped = agents["code_fetcher"].fetch_from_zip_bytes(data)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     if not code_files:
         raise HTTPException(status_code=400, detail="No supported source files found in the zip")
     response = _run_analysis(AnalyzeRequest(
@@ -225,7 +228,7 @@ def ask_question(request: QuestionRequest):
         result = agents["qa"].answer_question(request.question, repo, extra_context=request.context)
     except Exception as e:  # usually Ollama unreachable or the model missing
         logger.exception("Question answering failed")
-        raise HTTPException(status_code=502, detail=f"Question answering failed: {e}")
+        raise HTTPException(status_code=502, detail=f"Question answering failed: {e}") from e
     return QuestionResponse(**result)
 
 

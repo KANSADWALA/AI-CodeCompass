@@ -22,6 +22,12 @@ faiss-cpu>=1.8
 tree-sitter>=0.23
 tree-sitter-language-pack>=0.6
 
+# Static analysis for the Refactor agent (each is optional; missing tools are skipped)
+ruff>=0.5
+radon>=6
+bandit>=1.7
+vulture>=2.10
+
 # UI
 streamlit>=1.35
 streamlit-option-menu>=0.3

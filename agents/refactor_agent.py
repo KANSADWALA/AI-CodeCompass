@@ -2,6 +2,9 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from core.llm import make_llm
+from core.static_analysis import run_static_analysis
+
+MAX_PROMPT_FINDINGS = 40
 
 logger = logging.getLogger(__name__)
 
@@ -9,21 +12,20 @@ class RefactorAgent:
     def __init__(self, model_name: Optional[str] = None):
         self.llm = make_llm(model_name)
     
-    def analyze_code(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> str:
-        """Analyze code and suggest refactoring improvements"""
+    def analyze_code(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Run real analyzers + structural heuristics, then have the LLM rank and explain the findings.
+
+        Returns {"report": str, "findings": [...], "tools": {...}}; findings survive even if the LLM fails.
+        """
+        analysis = run_static_analysis(code_files)
+        issues = self._identify_code_issues(code_files, parsed_data)
         try:
-            # Analyze code quality issues
-            issues = self._identify_code_issues(code_files, parsed_data)
-            
-            # Generate refactoring suggestions
-            suggestions = self._generate_refactor_suggestions(issues, code_files)
-            
-            return suggestions
-            
-        except Exception as e:
-            logger.error(f"Error analyzing code: {e}")
-            return f"Error analyzing code: {e}"
-    
+            report = self._generate_refactor_suggestions(issues, code_files, analysis)
+        except Exception as e:  # e.g. Ollama down: still hand back the measured findings
+            logger.error(f"Error generating refactor report: {e}")
+            report = f"Could not generate the written report ({e}). The analyzer findings are listed below."
+        return {"report": report, "findings": analysis["findings"], "tools": analysis["tools"]}
+
     def _identify_code_issues(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> Dict[str, List]:
         """Identify potential code quality issues"""
         issues = {
@@ -112,45 +114,58 @@ class RefactorAgent:
                         "content_preview": lines[i][:50] + "..."
                     })
 
-    def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str]) -> str:
-        """Generate refactoring suggestions based on identified issues"""
-        prompt = f"""
-        You are a senior software engineer and code quality expert. Provide practical, actionable refactoring advice.
-        
-        Analyze the following code quality issues and provide specific refactoring suggestions:
+    def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str],
+                                       analysis: Dict[str, Any]) -> str:
+        """Ask the LLM to prioritise and explain measured findings (it must not invent new ones)."""
+        findings = analysis["findings"]
+        tool_status = "\n".join(
+            f"- {name}: {info['status']}" + (f" ({info['findings']} findings)" if "findings" in info
+                                              else f" ({info.get('reason')})")
+            for name, info in analysis["tools"].items())
+        counts = {sev: sum(f["severity"] == sev for f in findings) for sev in ("high", "medium", "low")}
+        listed = "\n".join(
+            f"- [{f['severity']}] {f['tool']} {f['rule']} at {f['file']}{':' + str(f['line']) if f['line'] else ''}: "
+            f"{f['message']}" for f in findings[:MAX_PROMPT_FINDINGS]) or "None"
+        more = f"\n(... {len(findings) - MAX_PROMPT_FINDINGS} more lower-priority findings not shown)" \
+            if len(findings) > MAX_PROMPT_FINDINGS else ""
 
-        **Long Functions (>50 lines):**
-        {self._format_issues(issues['long_functions'])}
+        prompt = f"""You are a senior software engineer reviewing a codebase. Below are MEASURED findings from static
+analysis tools plus structural checks. Turn them into a prioritized, actionable refactoring plan.
 
-        **Large Classes (>500 lines):**
-        {self._format_issues(issues['large_classes'])}
+**Analyzer status:**
+{tool_status}
 
-        **Complex Functions (>5 parameters):**
-        {self._format_issues(issues['complex_functions'])}
+**Analyzer findings** ({counts['high']} high, {counts['medium']} medium, {counts['low']} low), most severe first:
+{listed}{more}
 
-        **Missing Documentation:**
-        {self._format_issues(issues['missing_docs'])}
+**Structural checks:**
+Long functions (>50 lines):
+{self._format_issues(issues['long_functions'])}
 
-        **Potential Duplicate Code:**
-        {self._format_issues(issues['duplicate_code'])}
+Large classes (>500 lines):
+{self._format_issues(issues['large_classes'])}
 
-        **Project Overview:**
-        - Total files: {len(code_files)}
-        - Languages detected: {self._get_languages(code_files)}
+Functions with >5 parameters:
+{self._format_issues(issues['complex_functions'])}
 
-        Please provide:
-        1. **Priority Issues**: Most critical issues to address first
-        2. **Specific Refactoring Suggestions**: Concrete steps for each issue type
-        3. **Code Quality Improvements**: General recommendations
-        4. **Architecture Recommendations**: High-level structural improvements
-        5. **Best Practices**: Coding standards and patterns to adopt
+Duplicate code blocks:
+{self._format_issues(issues['duplicate_code'])}
 
-        Format the response clearly with actionable recommendations.
-        """
-        
-        response = self.llm.invoke(prompt)
-        return response
-    
+Missing docstrings: {len(issues['missing_docs'])} functions/classes
+
+**Project:** {len(code_files)} files; languages: {self._get_languages(code_files)}
+
+Write:
+1. **Fix first**: security issues and real bugs (high severity), each with why it matters and the concrete fix.
+2. **Refactor next**: complexity and structure problems, with a specific plan (what to extract or split).
+3. **Clean up**: dead code and style items, grouped rather than listed one by one.
+4. **Overall assessment**: two or three sentences on code health.
+
+Rules: cite every issue as `file:line`. Only discuss issues that appear above; do not invent new ones.
+Dead-code findings can be false positives (code used dynamically or by frameworks), so say "verify before deleting".
+"""
+        return self.llm.invoke(prompt)
+
     def _format_issues(self, issues: List[Dict]) -> str:
         """Format issues for display in prompt"""
         if not issues:
@@ -174,7 +189,7 @@ class RefactorAgent:
     def _get_languages(self, code_files: Dict[str, str]) -> str:
         """Get list of programming languages in the codebase"""
         extensions = set()
-        for file_path in code_files.keys():
+        for file_path in code_files:
             if '.' in file_path:
                 ext = file_path.split('.')[-1]
                 extensions.add(ext)

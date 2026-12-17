@@ -35,6 +35,8 @@ class CodeCompassState(BaseModel):
     qa_sources: List[Dict[str, Any]] = []
     qa_steps: List[Dict[str, Any]] = []
     refactor_suggestions: Optional[str] = None
+    refactor_findings: List[Dict[str, Any]] = []
+    analyzer_status: Dict[str, Any] = {}
     messages: List[str] = []
 
 
@@ -132,8 +134,12 @@ class CodeCompassWorkflow:
         return {"documentation": docs, "messages": state.messages + ["Documentation generated"]}
 
     def _suggest_refactors_node(self, state: CodeCompassState) -> dict:
-        suggestions = self.agents["refactor"].analyze_code(state.code_files, state.parsed_code)
-        return {"refactor_suggestions": suggestions, "messages": state.messages + ["Refactor suggestions generated"]}
+        result = self.agents["refactor"].analyze_code(state.code_files, state.parsed_code)
+        ran = [name for name, info in result["tools"].items() if info["status"] == "ok"]
+        return {"refactor_suggestions": result["report"], "refactor_findings": result["findings"],
+                "analyzer_status": result["tools"],
+                "messages": state.messages + [f"Refactor report generated from {len(result['findings'])} analyzer "
+                                              f"findings ({', '.join(ran) or 'no analyzers ran'})"]}
 
     def run(self, initial_state: CodeCompassState) -> CodeCompassState:
         result = self.graph.invoke(initial_state)

@@ -140,6 +140,7 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | `OLLAMA_AGENT_MODEL` | `OLLAMA_MODEL` | Model for the Q&A agent (must support tool calling) |
 | `OLLAMA_NUM_CTX` | `8192` | Context window for the Q&A agent |
 | `AGENT_MAX_STEPS` | `8` | Max tool-calling rounds per question |
+| `ANALYZER_TIMEOUT` | `120` | Per-tool timeout for the Refactor analyzers, in seconds |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
 | `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
 | `MAX_UPLOAD_MB` | `200` | Max repo archive / zip size |
@@ -160,6 +161,19 @@ Q&A is a tool-calling agent built with LangGraph, not a single prompt. It explor
 Safeguards: tools are read-only and work on the analyzed files only (no disk or network access), outputs are size-capped, older tool results are shortened to fit small context windows, repeated calls are flagged, bad calls come back as errors the model can correct, and a step budget (`AGENT_MAX_STEPS`) forces a final answer. The response lists the agent's steps and the files it looked at. Models without tool support (e.g. llama2) automatically fall back to one-shot retrieval. Small models (3B) work but explore less carefully; `qwen2.5-coder:7b` or `llama3.1:8b` give better answers.
 
 After any analysis, `POST /question` asks follow-up questions about the same repo.
+
+## 🛠️ How the Refactor agent works
+
+Refactor runs real static analyzers on the Python files first, then the LLM ranks and explains what they measured (it is told not to invent issues):
+
+| Tool | Finds |
+|---|---|
+| `ruff` | Real bugs (undefined names, redefinitions), bugbear pitfalls, unused imports, simplifications |
+| `radon` | Cyclomatic complexity per function and file maintainability index |
+| `bandit` | Security issues: `shell=True`, `eval`, weak hashes, missing request timeouts, ... |
+| `vulture` | Unused functions, classes and unreachable code |
+
+Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line`, `message`) next to the written plan, and the UI shows them as a filterable table with CSV export. The files are written to a private temp folder (paths that would escape it are refused), no analyzer executes the analyzed code, ruff runs `--isolated` so repo config can't change it, and a missing, slow or crashing tool is skipped without failing the run. Common false positives are filtered: FastAPI `File()`/`Form()` defaults, test `assert`s, and framework-registered functions and pydantic fields in vulture. Non-Python repos fall back to the structural checks only.
 
 ## 🔌 API
 

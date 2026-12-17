@@ -158,35 +158,43 @@ class RepoIndex:
         if not name:
             return "Empty symbol name."
         syms = list(self.symbols())
-        exact = [s for s in syms if s[0] == name or s[0].split(".")[-1] == name]
-        found = exact or [s for s in syms if s[0].lower() == name.lower()
-                          or s[0].split(".")[-1].lower() == name.lower()]
+        found = self._match_symbols(syms, name)
         if not found:
             close = difflib.get_close_matches(name, sorted({s[0] for s in syms}), n=6, cutoff=0.5)
             hint = f" Similar: {', '.join(close)}." if close else " Try grep instead."
             return f"No function, class or method named '{name}'.{hint}"
-        parts = []
-        for qual, kind, path, info in found[:5]:
-            start = info.get("line_start") or info.get("line")
-            end = info.get("line_end") or start
-            header = f"{kind} {qual} in {path}" + (f" lines {start}-{end}" if start else "")
-            if info.get("args") is not None:
-                header += f"\nargs: ({', '.join(info.get('args') or [])})"
-            if info.get("docstring"):
-                header += f"\ndocstring: {info['docstring'][:300]}"
-            if kind == "class" and info.get("methods"):
-                header += "\nmethods: " + ", ".join(m.get("name", "") for m in info["methods"])
-            if start and path in self.code_files:
-                lines = self.lines(path)
-                stop = min(end, start + 59)
-                code = "\n".join(f"{n:>5}| {_short(lines[n - 1])}" for n in range(start, min(stop, len(lines)) + 1))
-                if stop < end:
-                    code += f"\n... [{end - stop} more lines; use read_file]"
-                header += "\n" + code
-            parts.append(header)
+        parts = [self._describe_symbol(*s) for s in found[:5]]
         if len(found) > 5:
             parts.append(f"... {len(found) - 5} more definitions with this name")
         return _clip("\n\n".join(parts))
+
+    @staticmethod
+    def _match_symbols(syms, name: str):
+        """Exact qualified or short name first, then case-insensitive."""
+        def short(q):
+            return q.split(".")[-1]
+        exact = [s for s in syms if name in (s[0], short(s[0]))]
+        return exact or [s for s in syms if name.lower() in (s[0].lower(), short(s[0]).lower())]
+
+    def _describe_symbol(self, qual: str, kind: str, path: str, info: Dict[str, Any]) -> str:
+        start = info.get("line_start") or info.get("line")
+        end = info.get("line_end") or start
+        lines = [f"{kind} {qual} in {path}" + (f" lines {start}-{end}" if start else "")]
+        if info.get("args") is not None:
+            lines.append(f"args: ({', '.join(info.get('args') or [])})")
+        if info.get("docstring"):
+            lines.append(f"docstring: {info['docstring'][:300]}")
+        if kind == "class" and info.get("methods"):
+            lines.append("methods: " + ", ".join(m.get("name", "") for m in info["methods"]))
+        if start and path in self.code_files:
+            lines.append(self._numbered(path, start, end, max_lines=60))
+        return "\n".join(lines)
+
+    def _numbered(self, path: str, start: int, end: int, max_lines: int) -> str:
+        src = self.lines(path)
+        stop = min(end, start + max_lines - 1, len(src))
+        code = "\n".join(f"{n:>5}| {_short(src[n - 1])}" for n in range(start, stop + 1))
+        return code + (f"\n... [{end - stop} more lines; use read_file]" if stop < end else "")
 
     def find_usages(self, name: str, max_results: int = 40) -> str:
         name = (name or "").strip().strip("()`")

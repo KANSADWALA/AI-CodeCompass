@@ -47,7 +47,7 @@ if "results_cache" not in st.session_state:
 
 def file_md5(file_obj) -> str:
     """MD5 of an uploaded file, to detect the same zip being reused."""
-    return hashlib.md5(file_obj.getvalue()).hexdigest()
+    return hashlib.md5(file_obj.getvalue(), usedforsecurity=False).hexdigest()
 
 
 def render_result(data):
@@ -69,6 +69,9 @@ def render_result(data):
                 st.markdown(f"**{i}. `{step['tool']}({args})`**")
                 st.code(step.get("result_preview", ""), language="text")
 
+    if data.get("findings") or data.get("metadata", {}).get("analyzers"):
+        render_findings(data["findings"], data.get("metadata", {}).get("analyzers", {}))
+
     statistics = data.get("statistics") or {}
     skipped = data.get("metadata", {}).get("skipped_large_files", [])
     st.markdown(f"**📊 {data.get('files_processed', 0):,} files analyzed, "
@@ -80,6 +83,30 @@ def render_result(data):
                 st.write(f"{file['path']} — {file['size_kb']:,} KB")
             csv = pd.DataFrame(skipped).to_csv(index=False).encode("utf-8")
             st.download_button("📥 Download Skipped Files (CSV)", csv, "skipped_files.csv")
+
+
+def render_findings(findings, analyzers):
+    """Static-analysis findings table with severity / tool filters."""
+    status = " · ".join(f"{name}: {info['status']}" + (f" ({info['findings']})" if "findings" in info else "")
+                        for name, info in analyzers.items())
+    with st.expander(f"🔬 Analyzer findings ({len(findings)})", expanded=bool(findings)):
+        st.caption(status)
+        for name, info in analyzers.items():
+            if info["status"] != "ok":
+                st.caption(f"⚠️ {name} {info['status']}: {info.get('reason')}")
+        if not findings:
+            st.write("No issues found by the analyzers.")
+            return
+        df = pd.DataFrame(findings)[["severity", "tool", "rule", "file", "line", "message"]]
+        col1, col2 = st.columns(2)
+        sev = col1.multiselect("Severity", ["high", "medium", "low"], default=["high", "medium", "low"],
+                               key="findings_severity")
+        tools = col2.multiselect("Tool", sorted(df["tool"].unique()), default=sorted(df["tool"].unique()),
+                                 key="findings_tool")
+        view = df[df["severity"].isin(sev) & df["tool"].isin(tools)]
+        st.dataframe(view, use_container_width=True, hide_index=True)
+        st.download_button("📥 Download findings (CSV)", view.to_csv(index=False).encode("utf-8"),
+                           "findings.csv", key="findings_download")
 
 
 def save_logs(data, task_type, repo_label):
@@ -114,7 +141,7 @@ if selected == "Analyze Repo":
 
         task_icons = {"summary": "📝", "qa": "❓", "docs": "📄", "refactor": "🛠️"}
         tabs = st.tabs([f"{task_icons.get(t, '📦')} {t.capitalize()}" for t in st.session_state.results_cache])
-        for tab, result in zip(tabs, st.session_state.results_cache.values()):
+        for tab, result in zip(tabs, st.session_state.results_cache.values(), strict=True):
             with tab:
                 render_result(result)
 
