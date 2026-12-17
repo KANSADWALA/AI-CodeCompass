@@ -1,15 +1,13 @@
-from typing import Dict, Any, List
-from langchain_community.llms import Ollama
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema import HumanMessage, SystemMessage
 import logging
+from typing import Any, Dict, List, Optional
+
+from core.llm import make_llm
 
 logger = logging.getLogger(__name__)
 
 class DocumentationGenerator:
-    def __init__(self, model_name: str = "llama2"):
-        # Updated to use Ollama instead of ChatOpenAI
-        self.llm = Ollama(model=model_name, temperature=0.1)
+    def __init__(self, model_name: Optional[str] = None):
+        self.llm = make_llm(model_name)
     
     def generate_documentation(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> str:
         """Generate comprehensive documentation for the codebase"""
@@ -22,13 +20,7 @@ class DocumentationGenerator:
             api_docs = self._generate_api_documentation(doc_structure)
             
             # Combine documentation
-            full_docs = f"""# Project Documentation
-
-            {readme}
-
-            {api_docs}
-            """
-            return full_docs
+            return f"# Project Documentation\n\n{readme}\n\n{api_docs}\n"
             
         except Exception as e:
             logger.error(f"Error generating documentation: {e}")
@@ -46,7 +38,7 @@ class DocumentationGenerator:
         }
         
         for file_path, data in parsed_data.items():
-            if isinstance(data, dict) and "error" not in data:
+            if isinstance(data, dict) and not data.get("error"):
                 # Collect classes with their methods
                 for cls in data.get("classes", []):
                     cls_info = {
@@ -111,7 +103,6 @@ class DocumentationGenerator:
         Make it professional and informative.
         """
         
-        # Updated to use Ollama's direct invoke method
         response = self.llm.invoke(prompt)
         return response
     
@@ -141,7 +132,6 @@ class DocumentationGenerator:
         Use proper markdown formatting.
         """
         
-        # Updated to use Ollama's direct invoke method
         response = self.llm.invoke(prompt)
         return f"## API Documentation\n\n{response}"
     

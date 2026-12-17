@@ -19,7 +19,7 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 
 <li><strong>📁 File Chunking + Embeddings: </strong>Efficiently splits large files and generates semantic embeddings using FAISS + Sentence Transformers.</li>
 
-<li><strong>🖥️ Streamlit UI: </strong>Clean, interactive interface with dashboards, file insights, and download buttons for logs/metrics.</li>
+<li><strong>🖥️ Streamlit UI: </strong>Clean, interactive interface with dashboards, file insights, and download buttons for logs.</li>
 
 <li><strong>🧩 Modular Agents Architecture: </strong>Each task is handled by a dedicated agent (SummaryAgent, QAAgent, ParserAgent, DocGeneratorAgent, RefactorAgent) — easy to extend.</li>
 </ul>
@@ -52,7 +52,7 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 <ul>
   <li><strong>LangChain: </strong>Framework for chaining LLM calls, agents, and workflows.</li>
   
-  <li><strong>Ollama(LLaMA 2): </strong>Local LLM backend for generating summaries, answers, documentation, and refactoring suggestions.</li>
+  <li><strong>Ollama: </strong>Local LLM backend (default <code>llama3.1</code>, configurable with <code>OLLAMA_MODEL</code>) for generating summaries, answers, documentation, and refactoring suggestions.</li>
   
   <li><strong>LangGraph: </strong>Used to orchestrate workflows between multiple agents with conditional logic.</li>
 </ul>
@@ -63,7 +63,7 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 <ul>
   <li><strong>AST (Python standard library): </strong>For extracting structure from Python files.</li>
   
-  <li><strong>Tree-sitter: </strong>Syntax-aware parser used for multi-language support (JS, Java, C++, Python etc.).</li>
+  <li><strong>Tree-sitter (tree-sitter-language-pack): </strong>Syntax-aware parser used for multi-language support (JS, Java, C++, Go etc.). Optional.</li>
   
   <li><strong>Regex & Heuristics: </strong>For fallback parsing in unsupported or malformed files.</li>
 </ul>
@@ -72,23 +72,98 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 ### 🧠 Embeddings & Vector Store
 
 <ul>
-  <li><strong>Sentence Transformers (CodeBERT): </strong>For generating embeddings from code snippets.</li>
+  <li><strong>Sentence Transformers: </strong>For generating embeddings from code chunks (default <code>all-MiniLM-L6-v2</code>, configurable with <code>EMBEDDING_MODEL</code>).</li>
   
   <li><strong>FAISS (Facebook AI Similarity Search): </strong>High-performance vector store for semantic search (used in Q&A).</li>
 
-  <li><strong>Tiktoken: </strong>Efficient token counting for chunking logic in embeddings.</li>
+  <li><strong>LangChain text splitters: </strong>Language-aware chunking that splits on classes and functions.</li>
 </ul>
 
 
 ### 🔄 Code Fetching & Processing
 
 <ul>
-  <li><strong>PyGitHub: </strong>Fetches files and metadata directly from public/private GitHub repositories.</li>
+  <li><strong>GitHub zipball API: </strong>Downloads a whole public or private repository in one request.</li>
   
-  <li><strong>Zipfile + Tempfile: </strong>Handles local zipped repos and temporary storage.</li>
+  <li><strong>Zipfile: </strong>Reads source files straight out of uploaded or downloaded zips, in memory, with size limits.</li>
 </ul>
 
+## 🚀 Getting Started
 
+### Prerequisites
 
+- Python 3.10 or newer
+- [Ollama](https://ollama.com) running locally, with a model pulled:
 
+```bash
+ollama pull llama3.1
+```
 
+### Install
+
+```bash
+git clone https://github.com/KANSADWALA/AI-CodeCompass.git
+cd AI-CodeCompass
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env    # optional: set GITHUB_TOKEN, OLLAMA_MODEL, ...
+```
+
+For a GPU, install the matching PyTorch build from [pytorch.org](https://pytorch.org/get-started/locally/) before the requirements.
+
+### Run
+
+```bash
+python launcher.py
+```
+
+This starts the API on http://127.0.0.1:8000 (interactive docs at `/docs`) and opens the Streamlit UI. You can also run them separately:
+
+```bash
+uvicorn api.main:app --port 8000
+streamlit run ui/streamlit_app.py
+```
+
+The first Q&A run downloads the embedding model (about 90 MB).
+
+### Configuration
+
+All settings live in `.env` (see [.env.example](.env.example)):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `GITHUB_TOKEN` | empty | Needed only for private repos |
+| `OLLAMA_MODEL` | `llama3.1` | Model used by every agent |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
+| `OLLAMA_NUM_PREDICT` | `2048` | Max tokens per LLM answer |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
+| `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
+| `MAX_UPLOAD_MB` | `200` | Max repo archive / zip size |
+| `ALLOW_LOCAL_REPO_PATH` | `false` | Let the API read local folders via `repo_path` |
+
+## 🔌 API
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` | Status and loaded agents |
+| POST | `/analyze` | Analyze a GitHub URL, or files returned by an earlier call (`code_files`, `parsed_code`) |
+| POST | `/analyze-zip` | Analyze an uploaded zip (multipart form: `file`, `task_type`, `user_query`, ...) |
+| POST | `/question` | Ask a follow-up question about the repo indexed by the last `qa` run |
+| POST | `/parse-files` | Parse `{path: content}` files without the LLM |
+| GET | `/supported-languages` | Parser languages and extensions |
+
+`task_type` is one of `summary`, `qa`, `docs`, `refactor`.
+
+## 🧪 Tests
+
+```bash
+python -m pytest
+```
+
+The tests replace the LLM with a fake, so they don't need Ollama running.
+
+## ⚠️ Notes
+
+- The API is meant to run on your own machine. It binds to `127.0.0.1` and has no authentication, so don't expose it publicly as is.
+- One repository is indexed for Q&A at a time; analyzing another repo replaces the index.

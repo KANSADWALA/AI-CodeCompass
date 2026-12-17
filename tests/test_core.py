@@ -1,0 +1,157 @@
+import io
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agents.code_fetcher import CodeFetcherAgent, parse_github_url
+from agents.parser_agent import ParserAgent
+from agents.refactor_agent import RefactorAgent
+from core.graph_workflow import filter_files, is_test_path
+
+PY_SRC = '''
+import os
+
+def top():
+    """doc"""
+    return 1
+
+class Foo:
+    def a(self):
+        pass
+
+    def b(self, x):
+        return x
+'''
+
+
+def make_zip(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_python_methods_not_double_counted():
+    parsed = ParserAgent().parse_files({"m.py": PY_SRC})["m.py"]
+    assert isinstance(parsed, dict) and parsed["error"] is None
+    assert [f["name"] for f in parsed["functions"]] == ["top"]
+    assert [m["name"] for m in parsed["classes"][0]["methods"]] == ["a", "b"]
+    assert parsed["imports"][0]["module"] == "os"
+
+
+def test_refactor_sees_parsed_dicts():
+    # Regression: dicts always carry "error": None, which used to make every file get skipped
+    parsed = ParserAgent().parse_files({"m.py": PY_SRC})
+    issues = RefactorAgent()._identify_code_issues({"m.py": PY_SRC}, parsed)
+    missing = {i.get("function") or i.get("class") for i in issues["missing_docs"]}
+    assert missing == {"Foo", "Foo.a", "Foo.b"}
+
+
+def test_duplicate_detection_reports_each_pair_once():
+    block = "\n".join(f"value_{i} = compute_something_long({i}, another_argument)" for i in range(8))
+    files = {"a.py": block, "b.py": block, "c.py": "x = 1\n"}
+    issues = {"duplicate_code": []}
+    RefactorAgent()._check_duplicate_code(files, issues)
+    assert [(d["file1"], d["file2"]) for d in issues["duplicate_code"]] == [("a.py", "b.py")]
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("tests/test_x.py", True), ("src/foo_test.go", True), ("web/app.spec.ts", True),
+    ("src/latest.py", False), ("contest/main.py", False),
+])
+def test_is_test_path(path, expected):
+    assert is_test_path(path) is expected
+
+
+def test_filter_files_limits_and_filters():
+    files = {f"f{i}.py": "" for i in range(10)} | {"tests/test_a.py": "", "x.md": ""}
+    out = filter_files(files, [".py"], include_tests=False, max_files=3)
+    assert list(out) == ["f0.py", "f1.py", "f2.py"]
+    assert filter_files(out, [".py"], False, 3) == out  # idempotent
+
+
+def test_zip_strips_top_dir_skips_vendored_and_large():
+    fetcher = CodeFetcherAgent(max_file_kb=1)
+    data = make_zip({
+        "repo-main/app.py": "print(1)",
+        "repo-main/node_modules/x.js": "x",
+        "repo-main/.git/config.json": "{}",
+        "repo-main/big.py": "a" * 2048,
+        "repo-main/image.png": "bin",
+    })
+    files, skipped = fetcher.fetch_from_zip_bytes(data)
+    assert files == {"app.py": "print(1)"}
+    assert skipped == [{"path": "big.py", "size_kb": 2}]
+
+
+def test_bad_zip_raises_value_error():
+    with pytest.raises(ValueError):
+        CodeFetcherAgent().fetch_from_zip_bytes(b"not a zip")
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://github.com/a/b", ("a", "b", None)),
+    ("github.com/a/b.git", ("a", "b", None)),
+    ("https://github.com/a/b/tree/dev/src", ("a", "b", "dev")),
+])
+def test_parse_github_url(url, expected):
+    assert parse_github_url(url) == expected
+
+
+@pytest.mark.parametrize("url", ["https://evil.com/a/b", "http://169.254.169.254/a/b", "https://github.com/a"])
+def test_parse_github_url_rejects(url):
+    with pytest.raises(ValueError):
+        parse_github_url(url)
+
+
+class FakeLLM:
+    def __init__(self):
+        self.prompts = []
+
+    def invoke(self, prompt):
+        self.prompts.append(prompt)
+        return "fake answer"
+
+
+@pytest.fixture
+def client():
+    from api.main import app, agents
+    with TestClient(app) as c:
+        fake = FakeLLM()
+        for name in ("summary", "doc_generator", "refactor", "qa"):
+            agents[name].llm = fake
+        c.fake = fake
+        yield c
+
+
+def test_health(client):
+    body = client.get("/health").json()
+    assert body["status"] == "healthy" and "parser" in body["agents_loaded"]
+
+
+def test_analyze_zip_docs_end_to_end(client):
+    resp = client.post("/analyze-zip", data={"task_type": "docs"},
+                       files={"file": ("r.zip", make_zip({"r/m.py": PY_SRC}), "application/zip")})
+    body = resp.json()
+    assert resp.status_code == 200 and body["success"], body
+    assert body["files_processed"] == 1 and body["statistics"]["total_functions"] == 1
+    # the class and its methods reach the LLM prompt (bug: docs used to get an empty structure)
+    assert any("Foo" in p and "methods: a, b" in p for p in client.fake.prompts)
+
+
+def test_analyze_reuses_code_files(client):
+    resp = client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    body = resp.json()
+    assert body["success"] and body["result"] == "fake answer"
+    assert "m.py" in body["parsed_code"]
+
+
+def test_repo_path_disabled_by_default(client):
+    body = client.post("/analyze", json={"task_type": "summary", "repo_path": "C:/"}).json()
+    assert not body["success"] and "ALLOW_LOCAL_REPO_PATH" in body["result"]
+
+
+def test_question_requires_index(client):
+    assert client.post("/question", json={"question": "what?"}).status_code == 400

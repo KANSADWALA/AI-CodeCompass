@@ -1,15 +1,13 @@
-from typing import Dict, Any, List
-from langchain_community.llms import Ollama
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema import HumanMessage, SystemMessage
 import logging
+from typing import Any, Dict, List, Optional
+
+from core.llm import make_llm
 
 logger = logging.getLogger(__name__)
 
 class RefactorAgent:
-    def __init__(self, model_name: str = "llama2"):
-        # Updated to use Ollama instead of ChatOpenAI
-        self.llm = Ollama(model=model_name, temperature=0.1)
+    def __init__(self, model_name: Optional[str] = None):
+        self.llm = make_llm(model_name)
     
     def analyze_code(self, code_files: Dict[str, str], parsed_data: Dict[str, Any]) -> str:
         """Analyze code and suggest refactoring improvements"""
@@ -39,9 +37,15 @@ class RefactorAgent:
         }
         
         for file_path, data in parsed_data.items():
-            if isinstance(data, dict) and "error" not in data:
+            if isinstance(data, dict) and not data.get("error"):
+                has_docstrings = data.get("language") == "python"
+                # Functions plus class methods (named Class.method)
+                callables = list(data.get("functions", []))
+                for cls in data.get("classes", []):
+                    callables += [{**m, "name": f"{cls['name']}.{m['name']}"} for m in cls.get("methods", [])]
+
                 # Check for long functions (>50 lines)
-                for func in data.get("functions", []):
+                for func in callables:
                     if func.get("line_end", 0) - func.get("line_start", 0) > 50:
                         issues["long_functions"].append({
                             "file": file_path,
@@ -49,8 +53,8 @@ class RefactorAgent:
                             "lines": func.get("line_end", 0) - func.get("line_start", 0)
                         })
                     
-                    # Check for missing docstrings
-                    if not func.get("docstring"):
+                    # Check for missing docstrings (only the Python parser extracts docstrings)
+                    if has_docstrings and not func.get("docstring"):
                         issues["missing_docs"].append({
                             "file": file_path,
                             "function": func["name"],
@@ -75,7 +79,7 @@ class RefactorAgent:
                         })
                     
                     # Check for missing class docstrings
-                    if not cls.get("docstring"):
+                    if has_docstrings and not cls.get("docstring"):
                         issues["missing_docs"].append({
                             "file": file_path,
                             "class": cls["name"],
@@ -87,32 +91,27 @@ class RefactorAgent:
         
         return issues
     
-    def _check_duplicate_code(self, code_files: Dict[str, str], issues: Dict[str, List]):
-        """Simple duplicate code detection"""
-        file_lines = {}
-        
+    def _check_duplicate_code(self, code_files: Dict[str, str], issues: Dict[str, List], window: int = 5):
+        """Find 5-line blocks (stripped, >100 chars) that appear in more than one file. One hit per file pair."""
+        first_seen = {}  # block -> file it first appeared in
+        reported = set()
         for file_path, content in code_files.items():
             lines = [line.strip() for line in content.split('\n') if line.strip()]
-            file_lines[file_path] = lines
-        
-        # Look for identical functions or blocks (simplified)
-        for file1, lines1 in file_lines.items():
-            for file2, lines2 in file_lines.items():
-                if file1 != file2:
-                    # Check for similar line sequences
-                    for i in range(len(lines1) - 5):
-                        chunk1 = lines1[i:i+5]
-                        for j in range(len(lines2) - 5):
-                            chunk2 = lines2[j:j+5]
-                            if chunk1 == chunk2 and len('\n'.join(chunk1)) > 100:
-                                issues["duplicate_code"].append({
-                                    "file1": file1,
-                                    "file2": file2,
-                                    "lines": 5,
-                                    "content_preview": chunk1[0][:50] + "..."
-                                })
-                                break
-    
+            for i in range(len(lines) - window + 1):
+                block = "\n".join(lines[i:i + window])
+                if len(block) <= 100:
+                    continue
+                other = first_seen.setdefault(block, file_path)
+                pair = tuple(sorted((other, file_path)))
+                if other != file_path and pair not in reported:
+                    reported.add(pair)
+                    issues["duplicate_code"].append({
+                        "file1": pair[0],
+                        "file2": pair[1],
+                        "lines": window,
+                        "content_preview": lines[i][:50] + "..."
+                    })
+
     def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str]) -> str:
         """Generate refactoring suggestions based on identified issues"""
         prompt = f"""
@@ -149,7 +148,6 @@ class RefactorAgent:
         Format the response clearly with actionable recommendations.
         """
         
-        # Updated to use Ollama's direct invoke method
         response = self.llm.invoke(prompt)
         return response
     
@@ -160,10 +158,12 @@ class RefactorAgent:
         
         lines = []
         for issue in issues[:10]:  # Limit to first 10 issues
-            if "function" in issue:
-                lines.append(f"- {issue['file']}: {issue['function']} ({issue.get('lines', 'N/A')} lines)")
-            elif "class" in issue:
-                lines.append(f"- {issue['file']}: {issue['class']} ({issue.get('lines', 'N/A')} lines)")
+            name = issue.get("function") or issue.get("class")
+            if name:
+                detail = (f"{issue['lines']} lines" if "lines" in issue
+                          else f"{issue['parameter_count']} parameters" if "parameter_count" in issue
+                          else f"no docstring ({issue.get('type')})")
+                lines.append(f"- {issue['file']}: {name} ({detail})")
             elif "file1" in issue:
                 lines.append(f"- Duplicate between {issue['file1']} and {issue['file2']}")
             else:

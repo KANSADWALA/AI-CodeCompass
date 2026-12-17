@@ -1,48 +1,51 @@
-# This script launches a FastAPI backend and a Streamlit UI, ensuring the backend is ready before starting the UI.
-
-import subprocess
-import time
-import requests
-import sys
+# Starts the FastAPI backend, waits until it is healthy, then runs the Streamlit UI.
 import os
-from dotenv import load_dotenv
-load_dotenv()  
+import subprocess
+import sys
+import time
 
-def wait_for_backend(url, timeout=30):
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()
+
+API_PORT = os.getenv("API_PORT", "8000")
+
+
+def wait_for_backend(url, timeout=60):
     print("⏳ Waiting for FastAPI backend to be ready...")
     for _ in range(timeout):
         try:
-            if requests.get(url).status_code == 200:
+            if requests.get(url, timeout=2).status_code == 200:
                 print("✅ FastAPI backend is live!")
                 return True
-        except:
+        except requests.RequestException:
             pass
         time.sleep(1)
     print("❌ Backend not responding after timeout.")
     return False
 
+
 def main():
-    cwd = os.getcwd()
-    uvicorn_cmd = ["uvicorn", "api.main:app", "--port", "8000", "--reload"]
-    streamlit_cmd = ["streamlit", "run", "ui/streamlit_app.py"]
+    cwd = os.path.dirname(os.path.abspath(__file__))
+    # `python -m` uses this interpreter's packages, so it works inside a venv without PATH tweaks
+    uvicorn_cmd = [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", API_PORT]
+    streamlit_cmd = [sys.executable, "-m", "streamlit", "run", "ui/streamlit_app.py"]
 
     print("🚀 Starting FastAPI backend...")
     fastapi_proc = subprocess.Popen(uvicorn_cmd, cwd=cwd)
-
-    if not wait_for_backend("http://localhost:8000/health"):
-        fastapi_proc.terminate()
-        sys.exit(1)
-
-    print("🖥️ Launching Streamlit UI...")
     try:
+        if not wait_for_backend(f"http://127.0.0.1:{API_PORT}/health"):
+            sys.exit(1)
+        print("🖥️ Launching Streamlit UI...")
         subprocess.run(streamlit_cmd, cwd=cwd)
     except KeyboardInterrupt:
         print("🛑 Stopping...")
     finally:
-        print("🧹 Cleaning up...")
         fastapi_proc.terminate()
         fastapi_proc.wait()
         print("✅ Shutdown complete.")
+
 
 if __name__ == "__main__":
     main()
