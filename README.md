@@ -141,6 +141,8 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | `OLLAMA_NUM_CTX` | `8192` | Context window for the Q&A agent |
 | `AGENT_MAX_STEPS` | `8` | Max tool-calling rounds per question |
 | `AGENT_MAX_REVISIONS` | `1` | Times the Q&A agent may revise an answer that fails its self-check |
+| `CODECOMPASS_MEMORY` | `on` | Long-term memory; `off` disables it |
+| `CODECOMPASS_DB` | `data/codecompass.db` | Where memory is stored |
 | `ANALYZER_TIMEOUT` | `120` | Per-tool timeout for the Refactor analyzers, in seconds |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
 | `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
@@ -170,6 +172,16 @@ After any analysis, `POST /question` asks follow-up questions about the same rep
 Pick **auto** and describe what you want, e.g. *"Explain this repo and tell me what to fix first"*. A planner turns the request into steps (`summary`, `docs`, `refactor`, and `qa` with a specific question), up to 4 of them. A supervisor runs them in order, and each Q&A step gets the earlier steps' results as context. The answer is a short combined opening followed by every step's full output.
 
 The plan is validated: unknown tasks and duplicates are dropped, and a `qa` step without a question gets the request itself. If the LLM returns no usable JSON, a keyword plan is used instead. Small models tend to under-plan, so tasks the request clearly names (fix, docs, overview, ...) are added if the LLM left them out. A failing step is reported and the others still run. The combined opening goes through the same self-check as Q&A answers, and it is dropped if it cites files or names that don't exist.
+
+## 🧠 Memory across sessions
+
+CodeCompass remembers in a local SQLite file (`data/codecompass.db`, gitignored; stdlib `sqlite3`, no extra dependency):
+
+- **Repos**: the last 20 analyzed repos. After an API restart, `/question` still works on the most recent one, and `GET /repos` plus `repo_id` on `/question` let you switch back to an older one.
+- **Conversations**: a Q&A run returns `metadata.memory.conversation_id`. Pass it to `/question` and the agent sees the last 3 turns, so "where is *it* called?" works. `GET /conversations/{id}` returns the history. The UI shows a follow-up box under Q&A answers.
+- **Run history**: a refactor run compares itself with the previous run of the same repo (by URL or zip name) and reports how many findings were fixed or are new. Findings are matched without line numbers, so code moving around doesn't count as new.
+
+The analyzed code is stored in that file, on this machine only. Set `CODECOMPASS_MEMORY=off` to disable memory. A corrupt or locked database turns memory off and logs an error; the app keeps working.
 
 ## 🩹 Fix-it agent (human approval required)
 
@@ -202,6 +214,8 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 | POST | `/analyze` | Analyze a GitHub URL, or files returned by an earlier call (`code_files`, `parsed_code`) |
 | POST | `/analyze-zip` | Analyze an uploaded zip (multipart form: `file`, `task_type`, `user_query`, ...) |
 | POST | `/question` | Ask a follow-up question about the repo indexed by the last `qa` run |
+| GET | `/repos` | Remembered repos, newest first |
+| GET | `/conversations/{id}` | A Q&A conversation's history |
 | POST | `/fix` | Propose a patch for a finding or instruction (nothing is changed yet) |
 | POST | `/fix/{id}/apply` | Apply an approved proposal to the analyzed copy; returns the patch |
 | DELETE | `/fix/{id}` | Reject a proposal |

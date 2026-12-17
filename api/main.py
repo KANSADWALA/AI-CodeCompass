@@ -21,6 +21,7 @@ from agents.refactor_agent import RefactorAgent  # noqa: E402
 from agents.planner_agent import PlannerAgent  # noqa: E402
 from agents.summary_agent import SummaryAgent  # noqa: E402
 from core.embeddings import CodeEmbeddingProcessor  # noqa: E402
+from core.memory import MemoryStore  # noqa: E402
 from core.graph_workflow import CodeCompassState, CodeCompassWorkflow, TaskType  # noqa: E402
 from core.vector_store import CodeVectorStore  # noqa: E402
 
@@ -52,8 +53,13 @@ async def lifespan(app: FastAPI):
         "refactor": RefactorAgent(),
         "planner": PlannerAgent(),
         "fixer": FixerAgent(),
+        "memory": MemoryStore(),
     })
     workflow = CodeCompassWorkflow(agents)
+    stored = agents["memory"].load_repo()  # follow-up questions keep working after a restart
+    if stored:
+        last_repo.update(stored)
+        logger.info(f"Restored last analyzed repo {stored['label'] or stored['repo_id']} from memory")
     logger.info(f"AI CodeCompass ready with agents: {list(agents)}")
     yield
     agents.clear()
@@ -78,6 +84,8 @@ class AnalyzeRequest(BaseModel):
     # Results of a previous call, sent back to skip fetching and parsing
     code_files: Optional[Dict[str, str]] = None
     parsed_code: Optional[Dict[str, Any]] = None
+    label: Optional[str] = Field(None, max_length=300, description="Name to remember the repo by (default: URL)")
+    conversation_id: Optional[str] = Field(None, max_length=64, description="qa: continue this conversation")
 
 
 class AnalyzeResponse(BaseModel):
@@ -99,6 +107,8 @@ class AnalyzeResponse(BaseModel):
 class QuestionRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     context: Optional[str] = Field(None, max_length=5000, description="Additional context for the question")
+    conversation_id: Optional[str] = Field(None, max_length=64, description="Continue this conversation")
+    repo_id: Optional[str] = Field(None, max_length=64, description="Ask about a remembered repo (see /repos)")
 
 
 class QuestionResponse(BaseModel):
@@ -107,6 +117,8 @@ class QuestionResponse(BaseModel):
     steps: List[Dict[str, Any]] = []
     mode: str = "agent"
     verification: Dict[str, Any] = {}
+    conversation_id: Optional[str] = None
+    repo_id: Optional[str] = None
 
 
 class HealthResponse(BaseModel):
@@ -114,6 +126,12 @@ class HealthResponse(BaseModel):
     version: str
     agents_loaded: List[str]
     parsers_available: List[str]
+
+
+def last_repo_label(code_files: Dict[str, str]) -> Optional[str]:
+    """Re-runs send files without a URL; keep the label of the repo they came from."""
+    return last_repo.get("label") if last_repo.get("code_files") and set(code_files) <= set(last_repo["code_files"]) \
+        else None
 
 
 def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
@@ -142,8 +160,21 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             "refactor": result.refactor_suggestions,
             "auto": result.final_answer,
         }[request.task_type] or "No result generated."
-        last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code)
-        proposals.clear()  # fixes proposed against the previous repo no longer apply
+        memory = agents["memory"]
+        label = request.label or request.repo_url or request.repo_path or last_repo_label(result.code_files)
+        rid = memory.save_repo(result.code_files, result.parsed_code, label)
+        with repo_lock:
+            last_repo.clear()
+            last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code, repo_id=rid, label=label)
+            proposals.clear()  # fixes proposed against the previous repo no longer apply
+        remembered = {"repo_id": rid}
+        if result.refactor_findings or result.analyzer_status:
+            remembered["trend"] = memory.findings_trend(label, rid, result.refactor_findings)
+        memory.record_run(rid, request.task_type, result.refactor_findings if result.analyzer_status else None)
+        if request.task_type == "qa" and result.qa_response:
+            cid = memory.conversation(request.conversation_id, rid)
+            memory.add_turn(cid, request.user_query or "", result.qa_response, {"sources": result.qa_sources})
+            remembered["conversation_id"] = cid
 
         return AnalyzeResponse(
             success=True,
@@ -157,6 +188,7 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
                 "messages": result.messages,
                 "skipped_large_files": result.skipped_large_files,
                 "analyzers": result.analyzer_status,
+                "memory": remembered,
                 "plan": result.plan,
                 "step_results": [{k: v for k, v in r.items() if k != "output"} for r in result.step_results],
                 "repo_info": {"url": request.repo_url, "max_files": request.max_files,
@@ -223,7 +255,7 @@ def analyze_zip(
         raise HTTPException(status_code=400, detail="No supported source files found in the zip")
     response = _run_analysis(AnalyzeRequest(
         task_type=task_type, user_query=user_query, max_files=max_files,
-        include_tests=include_tests, code_files=code_files,
+        include_tests=include_tests, code_files=code_files, label=(file.filename or "upload.zip")[:300],
     ))
     response.metadata.setdefault("skipped_large_files", []).extend(skipped)
     return response
@@ -234,15 +266,45 @@ def ask_question(request: QuestionRequest):
     """Ask a follow-up question about the repository from the most recent analysis"""
     if workflow is None:
         raise HTTPException(status_code=503, detail="Workflow not initialized")
+    memory = agents["memory"]
+    wanted = request.repo_id or (memory.conversation_repo(request.conversation_id) if request.conversation_id else None)
+    if wanted and wanted != last_repo.get("repo_id"):
+        stored = memory.load_repo(wanted)
+        if not stored:
+            raise HTTPException(status_code=404, detail=f"Repo {wanted} is not in memory; see /repos")
+        with repo_lock:
+            last_repo.clear()
+            last_repo.update(stored)
+            proposals.clear()
     if not last_repo.get("code_files"):
         raise HTTPException(status_code=400, detail="No repository analyzed yet; run /analyze first")
-    repo = workflow.repo_index(CodeCompassState(**last_repo))
+    snapshot = dict(last_repo)
+    cid = memory.conversation(request.conversation_id, snapshot.get("repo_id") or "")
+    context = "\n\n".join(c for c in (memory.history_context(cid), request.context) if c) or None
+    repo = workflow.repo_index(CodeCompassState(**snapshot))
     try:
-        result = agents["qa"].answer_question(request.question, repo, extra_context=request.context)
+        result = agents["qa"].answer_question(request.question, repo, extra_context=context)
     except Exception as e:  # usually Ollama unreachable or the model missing
         logger.exception("Question answering failed")
         raise HTTPException(status_code=502, detail=f"Question answering failed: {e}") from e
-    return QuestionResponse(**result)
+    memory.add_turn(cid, request.question, result["answer"], {"sources": result["sources"], "mode": result["mode"]})
+    return QuestionResponse(**result, conversation_id=cid, repo_id=snapshot.get("repo_id"))
+
+
+@app.get("/repos")
+def list_repos():
+    """Repos remembered from earlier analyses (most recent first)."""
+    return {"repos": agents["memory"].list_repos(), "current": last_repo.get("repo_id"),
+            "memory_enabled": agents["memory"].enabled}
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: str):
+    messages = agents["memory"].messages(conversation_id)
+    if not messages:
+        raise HTTPException(status_code=404, detail="Unknown conversation")
+    return {"conversation_id": conversation_id, "repo_id": agents["memory"].conversation_repo(conversation_id),
+            "messages": messages}
 
 
 # ---------- fix-it agent: propose -> (user reviews diff) -> apply or reject ----------
@@ -293,7 +355,9 @@ def apply_fix(proposal_id: str):
         code_files = {**last_repo["code_files"], proposal["file"]: proposal["new_content"]}
         parsed = {**last_repo.get("parsed_code", {}),
                   **agents["parser"].parse_files({proposal["file"]: proposal["new_content"]})}
-        last_repo.update(code_files=code_files, parsed_code=parsed)
+        new_id = agents["memory"].update_file(last_repo.get("repo_id"), proposal["file"], proposal["new_content"],
+                                              parsed) if last_repo.get("repo_id") else None
+        last_repo.update(code_files=code_files, parsed_code=parsed, repo_id=new_id or last_repo.get("repo_id"))
     return {"applied": True, "file": proposal["file"], "patch": proposal["diff"],
             "new_content": proposal["new_content"],
             "note": "Applied to the analyzed copy. To change your files, run: git apply <patch file>"}

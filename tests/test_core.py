@@ -130,8 +130,9 @@ class FakeChat:
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
     from api.main import app, agents, last_repo
+    monkeypatch.setenv("CODECOMPASS_DB", str(tmp_path / "memory.db"))  # never touch the real memory file
     with TestClient(app) as c:
         last_repo.clear()
         fake = FakeLLM()
@@ -260,3 +261,58 @@ def test_new_analysis_drops_old_proposals(client, monkeypatch):
     prop = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 2"}).json()
     client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
     assert client.post(f"/fix/{prop['id']}/apply").status_code == 404
+
+
+def test_followups_remember_the_conversation(client):
+    from api.main import agents
+    seen = []
+    orig = agents["qa"].answer_question
+    agents["qa"].answer_question = lambda q, repo, extra_context=None: seen.append(extra_context) or orig(q, repo)
+    try:
+        first = client.post("/analyze", json={"task_type": "qa", "user_query": "what does top do?",
+                                              "code_files": {"m.py": PY_SRC}, "label": "demo"}).json()
+        cid = first["metadata"]["memory"]["conversation_id"]
+        assert cid and first["metadata"]["memory"]["repo_id"]
+        follow = client.post("/question", json={"question": "where is it called?", "conversation_id": cid}).json()
+        assert follow["conversation_id"] == cid
+        assert "what does top do?" in seen[-1] and "top returns 1" in seen[-1]   # history reached the agent
+        convo = client.get(f"/conversations/{cid}").json()["messages"]
+        assert [m["role"] for m in convo] == ["user", "assistant", "user", "assistant"]
+        # an unknown conversation id starts a new one instead of failing
+        fresh = client.post("/question", json={"question": "hi", "conversation_id": "nope"}).json()
+        assert fresh["conversation_id"] not in (cid, "nope")
+    finally:
+        agents["qa"].answer_question = orig
+
+
+def test_memory_survives_restart(client):
+    from api.main import app, last_repo
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}, "label": "demo"})
+    last_repo.clear()
+    with TestClient(app) as restarted:   # lifespan runs again, like an API restart (same CODECOMPASS_DB)
+        assert last_repo.get("label") == "demo" and "m.py" in last_repo["code_files"]
+        repos = restarted.get("/repos").json()
+        assert repos["memory_enabled"] and repos["repos"][0]["label"] == "demo"
+        assert repos["current"] == repos["repos"][0]["repo_id"]
+
+
+def test_switch_repo_by_id(client):
+    a = client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}}).json()
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"other.py": "def z():\n    return 0\n"}})
+    rid = a["metadata"]["memory"]["repo_id"]
+    body = client.post("/question", json={"question": "what does top do?", "repo_id": rid}).json()
+    assert body["repo_id"] == rid and body["sources"][0]["file_path"] == "m.py"
+    assert client.post("/question", json={"question": "x", "repo_id": "missing"}).status_code == 404
+
+
+def test_refactor_trend_between_runs(client):
+    v1 = {"m.py": "import os\nimport sys\n\ndef f():\n    return 1\n"}
+    v2 = {"m.py": "import os\n\ndef f():\n    return y\n"}
+    first = client.post("/analyze", json={"task_type": "refactor", "code_files": v1, "label": "repo"}).json()
+    if first["metadata"]["analyzers"]["ruff"]["status"] != "ok":
+        pytest.skip("ruff not installed")
+    assert first["metadata"]["memory"]["trend"] is None          # nothing to compare with yet
+    trend = client.post("/analyze", json={"task_type": "refactor", "code_files": v2, "label": "repo"}).json()[
+        "metadata"]["memory"]["trend"]
+    assert trend["fixed_count"] >= 1 and any("sys" in f["message"] for f in trend["fixed"])
+    assert any(f["rule"] == "F821" for f in trend["new"])

@@ -94,8 +94,22 @@ def render_result(data):
                 st.markdown(f"**{i}. `{step['tool']}({args})`**")
                 st.code(step.get("result_preview", ""), language="text")
 
+    trend = (data.get("metadata", {}).get("memory") or {}).get("trend")
+    if trend:
+        when = datetime.fromtimestamp(trend["previous_run"]).strftime("%d %b %H:%M")
+        st.info(f"📈 Since the last refactor run of this repo ({when}): {trend['previous_total']} → {trend['total']} "
+                f"findings, {trend['fixed_count']} fixed, {trend['new_count']} new.")
+        if trend["new"]:
+            with st.expander(f"🆕 New findings ({trend['new_count']})"):
+                for f in trend["new"]:
+                    st.write(f"• [{f['severity']}] {f['file']}:{f['line']} {f['rule']}: {f['message']}")
+
     if data.get("findings") or data.get("metadata", {}).get("analyzers"):
         render_findings(data["findings"], data.get("metadata", {}).get("analyzers", {}))
+
+    cid = (data.get("metadata", {}).get("memory") or {}).get("conversation_id")
+    if cid:
+        render_followups(cid)
 
     statistics = data.get("statistics") or {}
     skipped = data.get("metadata", {}).get("skipped_large_files", [])
@@ -108,6 +122,32 @@ def render_result(data):
                 st.write(f"{file['path']} — {file['size_kb']:,} KB")
             csv = pd.DataFrame(skipped).to_csv(index=False).encode("utf-8")
             st.download_button("📥 Download Skipped Files (CSV)", csv, "skipped_files.csv")
+
+
+def render_followups(cid):
+    """Follow-up questions in the same conversation; the agent sees the earlier turns."""
+    st.markdown("#### 💬 Follow-up")
+    history = st.session_state.setdefault("followups", {}).setdefault(cid, [])
+    for turn in history:
+        st.markdown(f"**You:** {turn['question']}")
+        st.markdown(turn["answer"])
+    with st.form(f"followup_{cid}", clear_on_submit=True):
+        question = st.text_input("Ask a follow-up about this answer or the repo")
+        asked = st.form_submit_button("Ask")
+    if asked and question.strip():
+        with st.spinner("Thinking..."):
+            try:
+                res = requests.post(f"{API_URL}/question", timeout=REQUEST_TIMEOUT,
+                                    json={"question": question.strip(), "conversation_id": cid})
+            except requests.RequestException as e:
+                st.error(f"Request failed: {e}")
+                return
+        if res.status_code != 200:
+            st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
+                "application/json") else res.text)
+            return
+        history.append({"question": question.strip(), "answer": res.json()["answer"]})
+        st.rerun()
 
 
 def render_findings(findings, analyzers):
@@ -273,7 +313,8 @@ if selected == "Analyze Repo":
                 if reuse:
                     st.info("🔁 Reusing the files from the previous analysis of this repo.")
                     res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT, json={
-                        **options, "code_files": last["code_files"], "parsed_code": last.get("parsed_code")})
+                        **options, "code_files": last["code_files"], "parsed_code": last.get("parsed_code"),
+                        "label": source[1] if source[0] == "url" else repo_zip.name})
                 elif source[0] == "zip":
                     form = {k: str(v).lower() if isinstance(v, bool) else str(v)
                             for k, v in options.items() if v is not None}
