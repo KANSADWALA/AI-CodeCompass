@@ -2,6 +2,8 @@ import json
 import logging
 import os
 import queue
+import shutil
+import tempfile
 import time
 import threading
 from collections import OrderedDict
@@ -32,7 +34,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 logger = logging.getLogger(__name__)
 
 VERSION = "2.1.0"
-MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "200"))
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
 # Reading arbitrary server folders is only safe when the API runs on your own machine
 ALLOW_LOCAL_REPO_PATH = os.getenv("ALLOW_LOCAL_REPO_PATH", "false").lower() == "true"
 
@@ -49,7 +51,7 @@ async def lifespan(app: FastAPI):
         "parser": ParserAgent(),
         "vector_store": CodeVectorStore(),  # embedding model loads lazily on first Q&A
         "embedding_processor": CodeEmbeddingProcessor(),
-        "code_fetcher": CodeFetcherAgent(max_download_mb=MAX_UPLOAD_MB),
+        "code_fetcher": CodeFetcherAgent(),
         "summary": SummaryAgent(),
         "qa": QAAgent(),
         "doc_generator": DocumentationGenerator(),
@@ -249,9 +251,17 @@ def analyze_zip(
     include_tests: bool = Form(True),
 ):
     """Analyze an uploaded zip of a repository"""
-    data = file.file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    # The upload is already spooled to disk by the server; read the zip from there instead of into memory
+    size = file.file.seek(0, os.SEEK_END)
+    file.file.seek(0)
+    if size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Zip exceeds {MAX_UPLOAD_MB} MB (set MAX_UPLOAD_MB to raise it)")
     try:
-        code_files, skipped = agents["code_fetcher"].fetch_from_zip_bytes(data)
+        # A real temp file: zipfile needs seekable(), which SpooledTemporaryFile lacks before Python 3.11
+        with tempfile.TemporaryFile() as tmp:
+            shutil.copyfileobj(file.file, tmp, 1024 * 1024)
+            tmp.seek(0)
+            code_files, skipped = agents["code_fetcher"].fetch_from_zip_file(tmp)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     if not code_files:

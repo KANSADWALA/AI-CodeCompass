@@ -1,0 +1,3 @@
+[server]
+# Match the API's MAX_UPLOAD_MB (Streamlit's own default is 200 MB)
+maxUploadSize = 2048

@@ -10,6 +10,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_PORT = os.getenv("API_PORT", "8000")
+# The launcher binds the API to 127.0.0.1 only, so letting it read local folders is safe here (and the
+# fastest way to analyze a big repo). Set ALLOW_LOCAL_REPO_PATH=false in .env to turn it off.
+os.environ.setdefault("ALLOW_LOCAL_REPO_PATH", "true")
 
 
 def wait_for_backend(url, timeout=60):
@@ -30,7 +33,9 @@ def main():
     cwd = os.path.dirname(os.path.abspath(__file__))
     # `python -m` uses this interpreter's packages, so it works inside a venv without PATH tweaks
     uvicorn_cmd = [sys.executable, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", API_PORT]
-    streamlit_cmd = [sys.executable, "-m", "streamlit", "run", "ui/streamlit_app.py"]
+    # Streamlit refuses uploads over 200 MB unless told otherwise; match the API's limit
+    streamlit_cmd = [sys.executable, "-m", "streamlit", "run", "ui/streamlit_app.py",
+                     "--server.maxUploadSize", os.getenv("MAX_UPLOAD_MB", "2048")]
 
     print("🚀 Starting FastAPI backend...")
     fastapi_proc = subprocess.Popen(uvicorn_cmd, cwd=cwd)

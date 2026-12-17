@@ -117,9 +117,9 @@ def render_result(data):
                 f"{statistics.get('total_functions', 0):,} functions, {statistics.get('total_classes', 0):,} classes**")
 
     if skipped:
-        with st.expander(f"📄 Skipped Large Files ({len(skipped)})"):
+        with st.expander(f"📄 Skipped files ({len(skipped)}): too large, lock files, minified or generated"):
             for file in skipped:
-                st.write(f"{file['path']} — {file['size_kb']:,} KB")
+                st.write(f"{file['path']} — {file['size_kb']:,} KB ({file.get('reason', 'too large')})")
             csv = pd.DataFrame(skipped).to_csv(index=False).encode("utf-8")
             st.download_button("📥 Download Skipped Files (CSV)", csv, "skipped_files.csv")
 
@@ -313,6 +313,8 @@ if selected == "Analyze Repo":
             repo_url = st.text_input("GitHub Repo URL")
         with col2:
             repo_zip = st.file_uploader("Or upload zipped repo", type=["zip"])
+        repo_path = st.text_input("Or a folder on this computer (nothing is uploaded; best for very big repos)",
+                                  placeholder=r"e.g. D:\My Projects\some-repo")
 
         task_type = st.selectbox("Select Task", ["auto", "summary", "qa", "docs", "refactor"],
                                  format_func=lambda t: "auto (describe what you want)" if t == "auto" else t)
@@ -330,8 +332,10 @@ if selected == "Analyze Repo":
             source = ("zip", file_md5(repo_zip))
         elif repo_url.strip():
             source = ("url", repo_url.strip())
+        elif repo_path.strip():
+            source = ("path", repo_path.strip().strip('"'))
         else:
-            st.error("Enter a GitHub URL or upload a zip first.")
+            st.error("Enter a GitHub URL, upload a zip or give a folder first.")
             st.stop()
         if task_type in ("qa", "auto") and not user_query.strip():
             st.error(f"Enter a {'question' if task_type == 'qa' else 'request'} for the {task_type} task.")
@@ -351,7 +355,7 @@ if selected == "Analyze Repo":
                     st.info("🔁 Reusing the files from the previous analysis of this repo.")
                     res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT, json={
                         **options, "code_files": last["code_files"], "parsed_code": last.get("parsed_code"),
-                        "label": source[1] if source[0] == "url" else repo_zip.name})
+                        "label": repo_zip.name if source[0] == "zip" else source[1]})
                 elif source[0] == "zip":
                     form = {k: str(v).lower() if isinstance(v, bool) else str(v)
                             for k, v in options.items() if v is not None}
@@ -359,7 +363,7 @@ if selected == "Analyze Repo":
                                         files={"file": (repo_zip.name, repo_zip.getvalue(), "application/zip")})
                 else:
                     res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT,
-                                        json={**options, "repo_url": source[1]})
+                                        json={**options, ("repo_url" if source[0] == "url" else "repo_path"): source[1]})
             except requests.RequestException as e:
                 st.error(f"❗ Request failed: {e}")
                 st.stop()
@@ -377,7 +381,7 @@ if selected == "Analyze Repo":
                 st.session_state.results_cache[task_type] = data
                 st.session_state.last_result = data
                 st.session_state.last_source = source
-                save_logs(data, task_type, source[1] if source[0] == "url" else repo_zip.name)
+                save_logs(data, task_type, repo_zip.name if source[0] == "zip" else source[1])
                 st.rerun()
 
 elif selected == "Dashboard":

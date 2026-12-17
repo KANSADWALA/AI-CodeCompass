@@ -83,7 +83,7 @@ def test_zip_strips_top_dir_skips_vendored_and_large():
     })
     files, skipped = fetcher.fetch_from_zip_bytes(data)
     assert files == {"app.py": "print(1)"}
-    assert skipped == [{"path": "big.py", "size_kb": 2}]
+    assert skipped == [{"path": "big.py", "size_kb": 2, "reason": "too large"}]
 
 
 def test_bad_zip_raises_value_error():
