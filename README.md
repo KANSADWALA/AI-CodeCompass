@@ -165,6 +165,12 @@ Safeguards: tools are read-only and work on the analyzed files only (no disk or 
 
 After any analysis, `POST /question` asks follow-up questions about the same repo.
 
+## 🗺️ Auto mode: planner and supervisor
+
+Pick **auto** and describe what you want, e.g. *"Explain this repo and tell me what to fix first"*. A planner turns the request into steps (`summary`, `docs`, `refactor`, and `qa` with a specific question), up to 4 of them. A supervisor runs them in order, and each Q&A step gets the earlier steps' results as context. The answer is a short combined opening followed by every step's full output.
+
+The plan is validated: unknown tasks and duplicates are dropped, and a `qa` step without a question gets the request itself. If the LLM returns no usable JSON, a keyword plan is used instead. Small models tend to under-plan, so tasks the request clearly names (fix, docs, overview, ...) are added if the LLM left them out. A failing step is reported and the others still run. The combined opening goes through the same self-check as Q&A answers, and it is dropped if it cites files or names that don't exist.
+
 ## 🛠️ How the Refactor agent works
 
 Refactor runs real static analyzers on the Python files first, then the LLM ranks and explains what they measured (it is told not to invent issues):
@@ -189,7 +195,7 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 | POST | `/parse-files` | Parse `{path: content}` files without the LLM |
 | GET | `/supported-languages` | Parser languages and extensions |
 
-`task_type` is one of `summary`, `qa`, `docs`, `refactor`.
+`task_type` is one of `auto`, `summary`, `qa`, `docs`, `refactor`. With `auto`, put the free-text request in `user_query`; the response's `metadata.plan` and `metadata.step_results` show what ran.
 
 ## 🧪 Tests
 

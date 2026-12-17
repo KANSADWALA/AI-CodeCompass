@@ -1,14 +1,16 @@
 import logging
+import time
 from typing import Any, Dict, List, Literal, Optional
 
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 
 from core.repo_tools import RepoIndex
+from core.verifier import AnswerVerifier
 
 logger = logging.getLogger(__name__)
 
-TaskType = Literal["summary", "qa", "docs", "refactor"]
+TaskType = Literal["summary", "qa", "docs", "refactor", "auto"]  # auto: planner picks the steps
 
 
 class CodeCompassState(BaseModel):
@@ -38,6 +40,9 @@ class CodeCompassState(BaseModel):
     refactor_suggestions: Optional[str] = None
     refactor_findings: List[Dict[str, Any]] = []
     analyzer_status: Dict[str, Any] = {}
+    plan: Dict[str, Any] = {}                 # auto: {"steps", "source", "note"?}
+    step_results: List[Dict[str, Any]] = []   # auto: one entry per executed step
+    final_answer: Optional[str] = None        # auto: combined answer
     messages: List[str] = []
 
 
@@ -75,12 +80,13 @@ class CodeCompassWorkflow:
         workflow.add_node("qa", self._answer_question_node)
         workflow.add_node("docs", self._generate_docs_node)
         workflow.add_node("refactor", self._suggest_refactors_node)
+        workflow.add_node("auto", self._plan_and_execute_node)
 
         workflow.set_entry_point("fetch_code")
         workflow.add_edge("fetch_code", "parse_code")
         workflow.add_conditional_edges("parse_code", lambda s: s.task_type,
-                                       {t: t for t in ("summary", "qa", "docs", "refactor")})
-        for task in ("summary", "qa", "docs", "refactor"):
+                                       {t: t for t in ("summary", "qa", "docs", "refactor", "auto")})
+        for task in ("summary", "qa", "docs", "refactor", "auto"):
             workflow.add_edge(task, END)
         return workflow.compile()
 
@@ -116,10 +122,10 @@ class CodeCompassWorkflow:
         summary = self.agents["summary"].generate_summary(state.code_files, state.parsed_code)
         return {"summary": summary, "messages": state.messages + ["Summary generated"]}
 
-    def _answer_question_node(self, state: CodeCompassState) -> dict:
+    def _answer_question_node(self, state: CodeCompassState, extra_context: Optional[str] = None) -> dict:
         if not state.user_query:
             return {"qa_response": "Please enter a question.", "messages": state.messages}
-        result = self.agents["qa"].answer_question(state.user_query, self.repo_index(state))
+        result = self.agents["qa"].answer_question(state.user_query, self.repo_index(state), extra_context)
         tools_used = sorted({step["tool"] for step in result["steps"]})
         check = result.get("verification", {})
         return {"qa_response": result["answer"], "qa_sources": result["sources"], "qa_steps": result["steps"],
@@ -145,6 +151,53 @@ class CodeCompassWorkflow:
                 "messages": state.messages + [f"Refactor report generated from {len(result['findings'])} analyzer "
                                               f"findings ({', '.join(ran) or 'no analyzers ran'})"]}
 
+    def _plan_and_execute_node(self, state: CodeCompassState) -> dict:
+        """Supervisor: plan the steps, run each sub-agent in order, then merge the results."""
+        request = (state.user_query or "").strip()
+        plan = self.agents["planner"].plan(request, list(state.code_files))
+        messages = state.messages + [f"Plan ({plan['source']}): " + " -> ".join(s["task"] for s in plan["steps"])]
+        state = state.model_copy(update={"messages": messages, "plan": plan})
+        runners = {"summary": (self._generate_summary_node, "summary"),
+                   "docs": (self._generate_docs_node, "documentation"),
+                   "refactor": (self._suggest_refactors_node, "refactor_suggestions")}
+        results = []
+        for step in plan["steps"]:
+            started = time.time()
+            try:
+                if step["task"] == "qa":
+                    update = self._answer_question_node(state.model_copy(update={"user_query": step["question"]}),
+                                                        extra_context=_context_from(results))
+                    output = update.get("qa_response") or ""
+                else:
+                    node, field = runners[step["task"]]
+                    update = node(state)
+                    output = update.get(field) or ""
+                failed = not output.strip() or output.lstrip().startswith(("Error", "⚠️"))
+                status = "error" if failed else "ok"
+            except Exception as e:  # noqa: BLE001 - one failing step must not lose the others' results
+                logger.exception(f"Plan step {step['task']} failed")
+                update, output, status = {"messages": state.messages + [f"{step['task']} failed: {e}"]}, \
+                    f"This step failed: {e}", "error"
+            state = state.model_copy(update=update)  # keep the step's sources / findings for the response
+            results.append({**step, "output": output, "status": status, "seconds": round(time.time() - started, 1),
+                            **({"verification": update.get("qa_verification", {})} if step["task"] == "qa" else {})})
+
+        verifier = AnswerVerifier(self.repo_index(state))
+        final = self.agents["planner"].synthesize(request, results, check=lambda t: verifier.verify(t)["errors"])
+        ok = sum(r["status"] == "ok" for r in results)
+        return {**state.model_dump(include={"qa_sources", "qa_steps", "qa_verification", "refactor_findings",
+                                            "analyzer_status", "summary", "documentation", "refactor_suggestions",
+                                            "qa_response"}),
+                "plan": plan, "step_results": results, "final_answer": final,
+                "messages": state.messages + [f"Ran {len(results)} planned steps ({ok} succeeded)"]}
+
     def run(self, initial_state: CodeCompassState) -> CodeCompassState:
         result = self.graph.invoke(initial_state)
         return CodeCompassState(**result) if isinstance(result, dict) else result
+
+
+def _context_from(results: List[Dict[str, Any]]) -> Optional[str]:
+    """Short notes from earlier plan steps, so a later question can build on them."""
+    notes = [f"[{r['task']} step]\n{r['output'][:1500]}" for r in results if r["status"] == "ok"]
+    return "Results from earlier analysis steps (verify against the code before relying on them):\n\n" + \
+        "\n\n".join(notes) if notes else None

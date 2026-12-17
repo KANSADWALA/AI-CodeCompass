@@ -15,6 +15,7 @@ from agents.doc_generator import DocumentationGenerator  # noqa: E402
 from agents.parser_agent import ParserAgent  # noqa: E402
 from agents.qa_agent import QAAgent  # noqa: E402
 from agents.refactor_agent import RefactorAgent  # noqa: E402
+from agents.planner_agent import PlannerAgent  # noqa: E402
 from agents.summary_agent import SummaryAgent  # noqa: E402
 from core.embeddings import CodeEmbeddingProcessor  # noqa: E402
 from core.graph_workflow import CodeCompassState, CodeCompassWorkflow, TaskType  # noqa: E402
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
         "qa": QAAgent(),
         "doc_generator": DocumentationGenerator(),
         "refactor": RefactorAgent(),
+        "planner": PlannerAgent(),
     })
     workflow = CodeCompassWorkflow(agents)
     logger.info(f"AI CodeCompass ready with agents: {list(agents)}")
@@ -134,6 +136,7 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             "qa": result.qa_response,
             "docs": result.documentation,
             "refactor": result.refactor_suggestions,
+            "auto": result.final_answer,
         }[request.task_type] or "No result generated."
         last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code)
 
@@ -149,6 +152,8 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
                 "messages": result.messages,
                 "skipped_large_files": result.skipped_large_files,
                 "analyzers": result.analyzer_status,
+                "plan": result.plan,
+                "step_results": [{k: v for k, v in r.items() if k != "output"} for r in result.step_results],
                 "repo_info": {"url": request.repo_url, "max_files": request.max_files,
                               "include_tests": request.include_tests},
             },

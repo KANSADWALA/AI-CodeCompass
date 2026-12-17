@@ -53,6 +53,18 @@ def file_md5(file_obj) -> str:
 def render_result(data):
     """Render one analysis result."""
     st.markdown(f"### 🧠 {data.get('task_type', 'Task').capitalize()} Result")
+    plan = (data.get("metadata") or {}).get("plan") or {}
+    if plan.get("steps"):
+        results = {i: r for i, r in enumerate(data["metadata"].get("step_results", []))}
+        with st.expander(f"🗺️ Plan: {' → '.join(s['task'] for s in plan['steps'])}"
+                         + (" (keyword fallback)" if plan.get("source") == "fallback" else "")):
+            for i, step in enumerate(plan["steps"]):
+                r = results.get(i, {})
+                icon = {"ok": "✅", "error": "❌"}.get(r.get("status"), "⏳")
+                st.write(f"{icon} **{step['task']}**" + (f": {step['question']}" if step.get("question") else "")
+                         + (f" ({r['seconds']}s)" if "seconds" in r else ""))
+            if plan.get("note"):
+                st.caption(plan["note"])
     st.markdown(data["result"])
 
     check = data.get("verification") or {}
@@ -165,8 +177,10 @@ if selected == "Analyze Repo":
         with col2:
             repo_zip = st.file_uploader("Or upload zipped repo", type=["zip"])
 
-        task_type = st.selectbox("Select Task", ["summary", "qa", "docs", "refactor"])
-        user_query = st.text_area("Ask a question (only for QA)", height=100)
+        task_type = st.selectbox("Select Task", ["auto", "summary", "qa", "docs", "refactor"],
+                                 format_func=lambda t: "auto (describe what you want)" if t == "auto" else t)
+        user_query = st.text_area("Your request or question (for auto and QA)", height=100,
+                                  placeholder="e.g. Explain this repo and tell me what to fix first")
         with st.expander("Options"):
             max_files = st.number_input("Max files", min_value=1, max_value=1000, value=100)
             include_tests = st.checkbox("Include test files", value=True)
@@ -181,8 +195,8 @@ if selected == "Analyze Repo":
         else:
             st.error("Enter a GitHub URL or upload a zip first.")
             st.stop()
-        if task_type == "qa" and not user_query.strip():
-            st.error("Enter a question for the QA task.")
+        if task_type in ("qa", "auto") and not user_query.strip():
+            st.error(f"Enter a {'question' if task_type == 'qa' else 'request'} for the {task_type} task.")
             st.stop()
         if not backend_is_ready():
             st.error(f"🚫 AI CodeCompass backend not reachable at {API_URL}. Please start the API.")
@@ -190,7 +204,7 @@ if selected == "Analyze Repo":
 
         last = st.session_state.last_result
         reuse = isinstance(last, dict) and last.get("code_files") and st.session_state.last_source == source
-        options = {"task_type": task_type, "user_query": user_query.strip() if task_type == "qa" else None,
+        options = {"task_type": task_type, "user_query": user_query.strip() if task_type in ("qa", "auto") else None,
                    "max_files": int(max_files), "include_tests": include_tests}
 
         with st.spinner(f"Running {task_type} analysis..."):

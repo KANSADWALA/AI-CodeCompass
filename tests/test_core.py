@@ -135,7 +135,7 @@ def client():
     with TestClient(app) as c:
         last_repo.clear()
         fake = FakeLLM()
-        for name in ("summary", "doc_generator", "refactor", "qa"):
+        for name in ("summary", "doc_generator", "refactor", "qa", "planner"):
             agents[name].llm = fake
         agents["qa"].chat = FakeChat()
         c.fake = fake
@@ -191,3 +191,15 @@ def test_refactor_returns_findings(client):
     assert set(body["metadata"]["analyzers"]) == {"ruff", "radon", "bandit", "vulture"}
     if body["metadata"]["analyzers"]["ruff"]["status"] == "ok":
         assert {"F401", "F821"} <= {f["rule"] for f in body["findings"]}
+
+
+def test_auto_runs_planned_steps(client):
+    # FakeLLM returns no JSON, so the keyword fallback plans summary + refactor + qa
+    body = client.post("/analyze", json={"task_type": "auto", "code_files": {"m.py": PY_SRC},
+                                         "user_query": "Give me an overview, find bugs, and how does top work?"}).json()
+    assert body["success"], body
+    plan = body["metadata"]["plan"]
+    assert plan["source"] == "fallback" and [s["task"] for s in plan["steps"]] == ["summary", "refactor", "qa"]
+    assert [r["status"] for r in body["metadata"]["step_results"]] == ["ok", "ok", "ok"]
+    assert "## Summary" in body["result"] and "## Q&A:" in body["result"] and "top returns 1" in body["result"]
+    assert body["steps"][0]["tool"] == "get_symbol"   # qa sources/steps still come back
