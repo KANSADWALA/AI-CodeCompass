@@ -13,36 +13,71 @@ from streamlit_option_menu import option_menu
 load_dotenv()
 
 API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
-REQUEST_TIMEOUT = 900  # seconds; local LLMs can be slow on big repos
+REQUEST_TIMEOUT = 3600  # seconds; a refactor of a very big repo on a local model can take tens of minutes
+
+TASKS = {
+    "auto": ("🗺️", "Auto", "Describe what you want; a planner picks and runs the steps"),
+    "summary": ("📝", "Summary", "What the project is, how it's organized, its stack"),
+    "qa": ("❓", "Q&A", "Ask a question; an agent searches and reads the code to answer, then checks its answer"),
+    "docs": ("📄", "Docs", "README and API documentation drafted from the code"),
+    "refactor": ("🛠️", "Refactor", "Static analysis (ruff, radon, bandit, vulture) plus a prioritized plan; "
+                                  "fix findings one by one"),
+}
+SOURCES = {"url": "🌐 GitHub URL", "zip": "🗜️ Zip upload", "path": "📁 Local folder"}
+
+st.set_page_config(page_title="AI CodeCompass", page_icon="🧭", layout="wide")
 
 
-def backend_is_ready() -> bool:
+@st.cache_data(ttl=15, show_spinner=False)
+def backend_health():
+    """/health, cached briefly so every rerun doesn't hit the API. None if it's unreachable."""
     try:
-        return requests.get(f"{API_URL}/health", timeout=2).status_code == 200
-    except requests.RequestException:
-        return False
+        res = requests.get(f"{API_URL}/health", timeout=3)
+        return res.json() if res.status_code == 200 else None
+    except (requests.RequestException, ValueError):
+        return None
 
 
-st.set_page_config(page_title="AI CodeCompass", layout="wide")
+def error_detail(res) -> str:
+    if res.headers.get("content-type", "").startswith("application/json"):
+        body = res.json()
+        return str(body.get("detail") or body.get("result") or body)
+    return res.text[:500]
+
+
+for key, default in (("last_result", None), ("last_source", None), ("results_cache", {})):
+    st.session_state.setdefault(key, default)
+
 
 with st.sidebar:
     st.title("🧭 AI CodeCompass")
-    st.markdown("### Your Autonomous Codebase Assistant")
+    st.caption("Agentic codebase assistant, running on local models")
     selected = option_menu(
-        menu_title="Main Menu",
+        menu_title=None,
         options=["Analyze Repo", "Dashboard", "About"],
         icons=["code-slash", "bar-chart", "info-circle"],
-        default_index=0
+        default_index=0,
     )
-    st.markdown("---")
-    st.markdown("your AI-powered codebase navigator")
-
-if "last_result" not in st.session_state:
-    st.session_state.last_result = None
-if "last_source" not in st.session_state:
-    st.session_state.last_source = None  # ("url", url) or ("zip", md5)
-if "results_cache" not in st.session_state:
-    st.session_state.results_cache = {}
+    health = backend_health()
+    if health is None:
+        st.error(f"Backend not reachable at {API_URL}. Start it with `python launcher.py`.")
+    else:
+        models = health.get("models") or {}
+        if models.get("ollama") is False:
+            st.warning("Backend is up, but Ollama isn't answering. Start Ollama.")
+        elif models.get("llm_installed") is False or models.get("agent_installed") is False:
+            missing = {models[k] for k in ("llm", "agent") if models.get(f"{k}_installed") is False}
+            st.warning(f"Model not installed in Ollama: {', '.join(sorted(missing))}. Run `ollama pull "
+                       f"{sorted(missing)[0]}` or set OLLAMA_MODEL in .env.")
+        else:
+            st.success("Backend connected")
+        if models.get("llm"):
+            agent = f" · Q&A agent: `{models['agent']}`" if models.get("agent") != models.get("llm") else ""
+            st.caption(f"Model: `{models['llm']}`{agent}")
+    last = st.session_state.last_result
+    if isinstance(last, dict):
+        st.markdown("---")
+        st.caption(f"Current repo: **{last.get('_repo_label', '?')}** · {last.get('files_processed', 0):,} files")
 
 
 def file_md5(file_obj) -> str:
@@ -50,30 +85,41 @@ def file_md5(file_obj) -> str:
     return hashlib.md5(file_obj.getvalue(), usedforsecurity=False).hexdigest()
 
 
-def render_result(data):
-    """Render one analysis result."""
-    st.markdown(f"### 🧠 {data.get('task_type', 'Task').capitalize()} Result")
-    plan = (data.get("metadata") or {}).get("plan") or {}
+def render_result(data, key):
+    """Render one analysis result. `key` keeps widget keys unique when several results are on screen."""
+    meta = data.get("metadata") or {}
+    stats = data.get("statistics") or {}
+    icon, name, _ = TASKS.get(data.get("task_type"), ("📦", data.get("task_type", "Task"), ""))
+    st.markdown(f"### {icon} {name}")
+    when = data.get("_finished", "")
+    st.caption(f"{data.get('_repo_label', '')} · {data.get('files_processed', 0):,} files · "
+               f"{stats.get('total_functions', 0):,} functions · {stats.get('total_classes', 0):,} classes · "
+               f"took {data.get('processing_time', 0):.0f}s" + (f" · {when}" if when else ""))
+
+    plan = meta.get("plan") or {}
     if plan.get("steps"):
-        results = {i: r for i, r in enumerate(data["metadata"].get("step_results", []))}
+        results = dict(enumerate(meta.get("step_results", [])))
         with st.expander(f"🗺️ Plan: {' → '.join(s['task'] for s in plan['steps'])}"
                          + (" (keyword fallback)" if plan.get("source") == "fallback" else "")):
             for i, step in enumerate(plan["steps"]):
                 r = results.get(i, {})
-                icon = {"ok": "✅", "error": "❌"}.get(r.get("status"), "⏳")
-                st.write(f"{icon} **{step['task']}**" + (f": {step['question']}" if step.get("question") else "")
-                         + (f" ({r['seconds']}s)" if "seconds" in r else ""))
+                mark = {"ok": "✅", "error": "❌"}.get(r.get("status"), "⏳")
+                st.write(f"{mark} **{step['task']}**" + (f": {step['question']}" if step.get("question") else "")
+                         + (f" ({r['seconds']}s)" if "seconds" in r else "")
+                         + (f" — {r['error']}" if r.get("error") else ""))
             if plan.get("note"):
                 st.caption(plan["note"])
-    st.markdown(data["result"])
+
+    with st.container(border=True):
+        st.markdown(data["result"])
 
     check = data.get("verification") or {}
     if check.get("status") in ("passed", "revised"):
         note = " after a revision" if check["status"] == "revised" else ""
-        st.success(f"✅ Self-check passed{note}: {check.get('checked', 0)} file, line and symbol references "
-                   f"verified against the code.")
+        st.success(f"Self-check passed{note}: {check.get('checked', 0)} file, line and symbol references "
+                   f"match the code.")
     elif check.get("status") == "failed":
-        st.warning("⚠️ Self-check found references that don't match the code. Treat these parts with care:\n\n"
+        st.warning("Self-check found references that don't match the code. Treat these parts with care:\n\n"
                    + "\n".join(f"- {e}" for e in check.get("errors", [])))
     if check.get("warnings"):
         with st.expander(f"🔎 Self-check notes ({len(check['warnings'])})"):
@@ -81,10 +127,11 @@ def render_result(data):
                 st.write(f"• {w}")
 
     if data.get("sources"):
-        with st.expander("📚 Sources used"):
+        with st.expander(f"📚 Sources ({len(data['sources'])})"):
             for src in data["sources"]:
                 lines = f":{src['start_line']}" if src.get("start_line") else ""
-                lines += f"-{src['end_line']}" if src.get("end_line") and src.get("end_line") != src.get("start_line") else ""
+                lines += f"-{src['end_line']}" if src.get("end_line") and src.get("end_line") != src.get(
+                    "start_line") else ""
                 st.write(f"• `{src.get('file_path')}{lines}`")
 
     if data.get("steps"):
@@ -94,7 +141,7 @@ def render_result(data):
                 st.markdown(f"**{i}. `{step['tool']}({args})`**")
                 st.code(step.get("result_preview", ""), language="text")
 
-    trend = (data.get("metadata", {}).get("memory") or {}).get("trend")
+    trend = (meta.get("memory") or {}).get("trend")
     if trend:
         when = datetime.fromtimestamp(trend["previous_run"]).strftime("%d %b %H:%M")
         st.info(f"📈 Since the last refactor run of this repo ({when}): {trend['previous_total']} → {trend['total']} "
@@ -104,35 +151,33 @@ def render_result(data):
                 for f in trend["new"]:
                     st.write(f"• [{f['severity']}] {f['file']}:{f['line']} {f['rule']}: {f['message']}")
 
-    if data.get("findings") or data.get("metadata", {}).get("analyzers"):
-        render_findings(data["findings"], data.get("metadata", {}).get("analyzers", {}))
+    if data.get("findings") or meta.get("analyzers"):
+        render_findings(data.get("findings") or [], meta.get("analyzers") or {}, key)
 
-    cid = (data.get("metadata", {}).get("memory") or {}).get("conversation_id")
+    cid = (meta.get("memory") or {}).get("conversation_id")
     if cid:
         render_followups(cid)
 
-    statistics = data.get("statistics") or {}
-    skipped = data.get("metadata", {}).get("skipped_large_files", [])
-    st.markdown(f"**📊 {data.get('files_processed', 0):,} files analyzed, "
-                f"{statistics.get('total_functions', 0):,} functions, {statistics.get('total_classes', 0):,} classes**")
-
+    skipped = meta.get("skipped_large_files") or []
     if skipped:
-        with st.expander(f"📄 Skipped files ({len(skipped)}): too large, lock files, minified or generated"):
-            for file in skipped:
-                st.write(f"{file['path']} — {file['size_kb']:,} KB ({file.get('reason', 'too large')})")
-            csv = pd.DataFrame(skipped).to_csv(index=False).encode("utf-8")
-            st.download_button("📥 Download Skipped Files (CSV)", csv, "skipped_files.csv")
+        with st.expander(f"📄 Skipped files ({len(skipped)})"):
+            st.caption("Left out on purpose: too large, lock files, minified bundles or generated code.")
+            st.dataframe(pd.DataFrame(skipped).rename(columns={"path": "File", "size_kb": "KB", "reason": "Reason"}),
+                         use_container_width=True, hide_index=True)
 
 
 def render_followups(cid):
     """Follow-up questions in the same conversation; the agent sees the earlier turns."""
-    st.markdown("#### 💬 Follow-up")
+    st.markdown("#### 💬 Follow-up questions")
     history = st.session_state.setdefault("followups", {}).setdefault(cid, [])
     for turn in history:
-        st.markdown(f"**You:** {turn['question']}")
-        st.markdown(turn["answer"])
+        with st.chat_message("user"):
+            st.markdown(turn["question"])
+        with st.chat_message("assistant"):
+            st.markdown(turn["answer"])
     with st.form(f"followup_{cid}", clear_on_submit=True):
-        question = st.text_input("Ask a follow-up about this answer or the repo")
+        question = st.text_input("Ask about this answer or the repo",
+                                 placeholder="e.g. Where is that function called from?")
         asked = st.form_submit_button("Ask")
     if asked and question.strip():
         answer = stream_question(question.strip(), cid)
@@ -159,8 +204,7 @@ def stream_question(question, cid):
                                json={"question": question, "conversation_id": cid}) as res:
                 if res.status_code != 200:
                     status.update(label="Failed", state="error")
-                    st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
-                        "application/json") else res.text)
+                    st.error(error_detail(res))
                     return None
                 for line in res.iter_lines():
                     if not line:
@@ -186,40 +230,47 @@ def stream_question(question, cid):
     return None
 
 
-def render_findings(findings, analyzers):
+def render_findings(findings, analyzers, key):
     """Static-analysis findings table with severity / tool filters."""
-    status = " · ".join(f"{name}: {info['status']}" + (f" ({info['findings']})" if "findings" in info else "")
-                        for name, info in analyzers.items())
     with st.expander(f"🔬 Analyzer findings ({len(findings)})", expanded=bool(findings)):
-        st.caption(status)
-        for name, info in analyzers.items():
-            if info["status"] != "ok":
-                st.caption(f"⚠️ {name} {info['status']}: {info.get('reason')}")
+        cols = st.columns(max(1, len(analyzers)))
+        for col, (name, info) in zip(cols, analyzers.items(), strict=False):
+            if info["status"] == "ok":
+                col.metric(name, info.get("findings", 0))
+            else:
+                col.metric(name, info["status"], help=info.get("reason"))
         if not findings:
             st.write("No issues found by the analyzers.")
             return
         df = pd.DataFrame(findings)[["severity", "tool", "rule", "file", "line", "message"]]
+        df["line"] = df["line"].astype("Int64")  # whole numbers, blank when a finding has no line
         col1, col2 = st.columns(2)
         sev = col1.multiselect("Severity", ["high", "medium", "low"], default=["high", "medium", "low"],
-                               key="findings_severity")
+                               key=f"{key}_severity")
         tools = col2.multiselect("Tool", sorted(df["tool"].unique()), default=sorted(df["tool"].unique()),
-                                 key="findings_tool")
+                                 key=f"{key}_tool")
         view = df[df["severity"].isin(sev) & df["tool"].isin(tools)]
-        st.dataframe(view, use_container_width=True, hide_index=True)
+        st.dataframe(view, use_container_width=True, hide_index=True,
+                     column_config={"line": st.column_config.NumberColumn(format="%d")})
         st.download_button("📥 Download findings (CSV)", view.to_csv(index=False).encode("utf-8"),
-                           "findings.csv", key="findings_download")
-        render_fix_panel(view.to_dict("records"))
+                           "findings.csv", key=f"{key}_download")
+        # The original dicts, not DataFrame rows: pandas turns line numbers into floats (63.0) and None into NaN
+        render_fix_panel([findings[i] for i in view.index], key)
 
 
-def render_fix_panel(findings):
+def render_fix_panel(findings, key):
     """Fix-it agent: propose a patch for one finding, review the diff, then apply or reject it."""
     st.markdown("#### 🩹 Fix a finding")
     if not findings:
+        st.caption("No findings match the filters.")
         return
-    labels = [f"[{f['severity']}] {f['file']}:{f['line']} {f['rule']}: {str(f['message'])[:80]}" for f in findings]
-    choice = st.selectbox("Finding", range(len(findings)), format_func=labels.__getitem__, key="fix_choice")
-    note = st.text_input("Extra instructions (optional)", key="fix_note")
-    if st.button("Propose fix", key="fix_propose"):
+    labels = [f"[{f['severity']}] {f['file']}" + (f":{f['line']}" if f.get("line") else "")
+              + f" {f['rule']}: {str(f['message'])[:80]}" for f in findings]
+    choice = st.selectbox("Finding", range(len(findings)), format_func=labels.__getitem__, key=f"{key}_fix_choice")
+    note = st.text_input("Extra instructions (optional)", key=f"{key}_fix_note")
+    state = st.session_state.setdefault("fix", {}).setdefault(key, {})
+    if st.button("Propose fix", key=f"{key}_fix_propose"):
+        state.pop("applied", None)
         with st.spinner("Writing and checking a patch..."):
             try:
                 res = requests.post(f"{API_URL}/fix", timeout=REQUEST_TIMEOUT,
@@ -227,20 +278,18 @@ def render_fix_panel(findings):
             except requests.RequestException as e:
                 st.error(f"Request failed: {e}")
                 return
-        if res.status_code == 200:
-            st.session_state.fix_proposal = res.json()
-        else:
-            st.session_state.fix_proposal = None
-            st.error(res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
-                "application/json") else res.text)
+        state["proposal"] = res.json() if res.status_code == 200 else None
+        if res.status_code != 200:
+            st.error(error_detail(res))
 
-    applied = st.session_state.get("fix_applied")
+    applied = state.get("applied")
     if applied:
-        st.success(f"Applied to {applied['file']} in the analyzed copy. Download the patch and run "
-                   f"`git apply codecompass_fix.patch` to change your files.")
+        st.success(f"Applied to {applied['file']} in the analyzed copy (your files are unchanged). Download the "
+                   f"patch and run `git apply codecompass_fix.patch` to apply it to your files. Re-run refactor "
+                   f"to refresh the findings.")
         st.download_button("📥 Download patch", applied["patch"].encode("utf-8"), "codecompass_fix.patch",
-                           key="fix_patch")
-    proposal = st.session_state.get("fix_proposal")
+                           key=f"{key}_fix_patch")
+    proposal = state.get("proposal")
     if not proposal:
         return
     checks = proposal.get("checks") or {}
@@ -252,12 +301,12 @@ def render_fix_panel(findings):
     st.caption("The checks confirm the code parses and adds no new analyzer findings. They can't prove behaviour "
                "is unchanged, so read the diff before applying.")
     col1, col2 = st.columns(2)
-    if col1.button("✅ Apply", key="fix_apply"):
+    if col1.button("✅ Apply", key=f"{key}_fix_apply"):
         res = requests.post(f"{API_URL}/fix/{proposal['id']}/apply", timeout=60)
-        st.session_state.fix_proposal = None
+        state["proposal"] = None
         if res.status_code == 200:
             body = res.json()
-            st.session_state.fix_applied = body
+            state["applied"] = body
             last = st.session_state.get("last_result")
             if isinstance(last, dict) and body.get("repo_id"):  # re-runs use the fixed repo on the server
                 last.setdefault("metadata", {})["repo_id"] = body["repo_id"]
@@ -266,10 +315,10 @@ def render_fix_panel(findings):
                 (last.get("parsed_code") or {}).pop(body["file"], None)  # re-parsed on the next run
             st.rerun()
         else:
-            st.error(res.json().get("detail", res.text))
-    if col2.button("✖ Reject", key="fix_reject"):
+            st.error(error_detail(res))
+    if col2.button("✖ Reject", key=f"{key}_fix_reject"):
         requests.delete(f"{API_URL}/fix/{proposal['id']}", timeout=60)
-        st.session_state.fix_proposal = None
+        state["proposal"] = None
         st.rerun()
 
 
@@ -287,249 +336,218 @@ def save_logs(data, task_type, repo_label):
         "repo": repo_label,
         "files_processed": data.get("files_processed", 0),
         "statistics": data.get("statistics", {}),
-        "metadata": metadata,
+        "metadata": {k: v for k, v in metadata.items() if k != "file_lines"},
     }
     with open(os.path.join("logs", f"analysis_summary_{task_type}_{now_str}.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
 
+def run_analysis(source, label, task_type, user_query, max_files, include_tests, repo_zip):
+    """Call the API; returns the response or None (errors are shown)."""
+    last = st.session_state.last_result
+    options = {"task_type": task_type, "user_query": user_query if task_type in ("qa", "auto") else None,
+               "max_files": max_files or None, "include_tests": include_tests}
+    # Re-use the files already on the server only for the same source AND the same filters: a re-run on a
+    # stored repo can only narrow it, so changed filters must fetch again
+    same = isinstance(last, dict) and st.session_state.last_source == (source, max_files, include_tests)
+    rid = (last.get("metadata") or {}).get("repo_id") if same else None
+    try:
+        if same and (rid or last.get("code_files")):
+            repo = {"repo_id": rid} if rid else {"code_files": last["code_files"],
+                                                 "parsed_code": last.get("parsed_code")}
+            res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT,
+                                json={**options, **repo, "label": label})
+            if res.status_code == 200 and not res.json().get("success") and "analyze it again" in res.json().get(
+                    "result", ""):
+                same = False  # the server forgot it (pruned or restarted without memory): fetch again
+        if not same or not (rid or last.get("code_files")):
+            if source[0] == "zip":
+                form = {k: str(v).lower() if isinstance(v, bool) else str(v)
+                        for k, v in options.items() if v is not None}
+                res = requests.post(f"{API_URL}/analyze-zip", timeout=REQUEST_TIMEOUT, data=form,
+                                    files={"file": (repo_zip.name, repo_zip.getvalue(), "application/zip")})
+            else:
+                res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT,
+                                    json={**options, ("repo_url" if source[0] == "url" else "repo_path"): source[1]})
+    except requests.RequestException as e:
+        st.error(f"Request failed: {e}")
+        return None
+    if res.status_code != 200:
+        st.error(f"Error {res.status_code}: {error_detail(res)}")
+        return None
+    data = res.json()
+    if not data.get("success"):
+        st.error(data.get("result") or "Analysis failed")
+        return None
+    return data
+
+
 if selected == "Analyze Repo":
-    st.title("🔍 Analyze Codebase")
+    st.title("🔍 Analyze a codebase")
 
-    if st.session_state.results_cache:
-        if st.button("🧹 Clear All Results"):
-            st.session_state.results_cache.clear()
-            st.session_state.last_result = None
-            st.session_state.last_source = None
-            st.rerun()
+    with st.container(border=True):
+        kind = st.radio("Source", list(SOURCES), format_func=SOURCES.get, horizontal=True,
+                        label_visibility="collapsed")
+        repo_zip = None
+        if kind == "url":
+            value = st.text_input("GitHub repository URL", placeholder="https://github.com/owner/repo")
+        elif kind == "zip":
+            repo_zip = st.file_uploader("Zipped repository", type=["zip"])
+            value = repo_zip.name if repo_zip else ""
+        else:
+            value = st.text_input("Folder on this computer", placeholder=r"D:\My Projects\some-repo",
+                                  help="Read in place, nothing is uploaded. Fastest for big repos.")
 
-        task_icons = {"summary": "📝", "qa": "❓", "docs": "📄", "refactor": "🛠️"}
-        tabs = st.tabs([f"{task_icons.get(t, '📦')} {t.capitalize()}" for t in st.session_state.results_cache])
-        for tab, result in zip(tabs, st.session_state.results_cache.values(), strict=True):
-            with tab:
-                render_result(result)
-
-    with st.form("analyze_form"):
-        col1, col2 = st.columns(2)
-        with col1:
-            repo_url = st.text_input("GitHub Repo URL")
-        with col2:
-            repo_zip = st.file_uploader("Or upload zipped repo", type=["zip"])
-        repo_path = st.text_input("Or a folder on this computer (nothing is uploaded; best for very big repos)",
-                                  placeholder=r"e.g. D:\My Projects\some-repo")
-
-        task_type = st.selectbox("Select Task", ["auto", "summary", "qa", "docs", "refactor"],
-                                 format_func=lambda t: "auto (describe what you want)" if t == "auto" else t)
-        user_query = st.text_area("Your request or question (for auto and QA)", height=100,
-                                  placeholder="e.g. Explain this repo and tell me what to fix first")
+        task_type = st.radio("Task", list(TASKS), horizontal=True,
+                             format_func=lambda t: f"{TASKS[t][0]} {TASKS[t][1]}")
+        st.caption(TASKS[task_type][2])
+        user_query = ""
+        if task_type in ("qa", "auto"):
+            user_query = st.text_area("Your question" if task_type == "qa" else "What do you want?", height=90,
+                                      placeholder="e.g. How is a request routed to its handler?" if task_type == "qa"
+                                      else "e.g. Explain this repo and tell me what to fix first")
         with st.expander("Options"):
-            max_files = st.number_input("Max files (0 = all)", min_value=0, value=0,
-                                        help="Leave at 0 to analyze every file; set a number for a quick look")
-            include_tests = st.checkbox("Include test files", value=True)
-        submit = st.form_submit_button("🚀 Run Analysis")
+            col1, col2 = st.columns(2)
+            max_files = col1.number_input("Max files (0 = all)", min_value=0, value=0,
+                                          help="0 analyzes every file. A number gives a quick look at a huge repo.")
+            include_tests = col2.checkbox("Include test files", value=True)
+        submit = st.button("🚀 Run analysis", type="primary", use_container_width=True)
 
     if submit:
-        # An uploaded zip wins over the URL field
-        if repo_zip:
-            source = ("zip", file_md5(repo_zip))
-        elif repo_url.strip():
-            source = ("url", repo_url.strip())
-        elif repo_path.strip():
-            source = ("path", repo_path.strip().strip('"'))
+        value = (value or "").strip().strip('"')
+        if not value:
+            st.error({"url": "Enter a GitHub URL.", "zip": "Upload a zip.", "path": "Enter a folder."}[kind])
+        elif task_type in ("qa", "auto") and not user_query.strip():
+            st.error(f"Enter a {'question' if task_type == 'qa' else 'request'} first.")
+        elif backend_health() is None and (backend_health.clear() or backend_health() is None):
+            st.error(f"Backend not reachable at {API_URL}. Start it with `python launcher.py`.")
         else:
-            st.error("Enter a GitHub URL, upload a zip or give a folder first.")
-            st.stop()
-        if task_type in ("qa", "auto") and not user_query.strip():
-            st.error(f"Enter a {'question' if task_type == 'qa' else 'request'} for the {task_type} task.")
-            st.stop()
-        if not backend_is_ready():
-            st.error(f"🚫 AI CodeCompass backend not reachable at {API_URL}. Please start the API.")
-            st.stop()
-
-        last = st.session_state.last_result
-        reuse = isinstance(last, dict) and st.session_state.last_source == source and (
-            (last.get("metadata") or {}).get("repo_id") or last.get("code_files"))
-        options = {"task_type": task_type, "user_query": user_query.strip() if task_type in ("qa", "auto") else None,
-                   "max_files": int(max_files) or None, "include_tests": include_tests}
-
-        with st.spinner(f"Running {task_type} analysis..."):
-            try:
-                if reuse:
-                    st.info("🔁 Reusing the files from the previous analysis of this repo.")
-                    # By repo id: the files are already on the server (sending them back would mean the whole repo)
-                    rid = (last.get("metadata") or {}).get("repo_id")
-                    repo = {"repo_id": rid} if rid else {"code_files": last["code_files"],
-                                                         "parsed_code": last.get("parsed_code")}
-                    res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT, json={
-                        **options, **repo, "label": repo_zip.name if source[0] == "zip" else source[1]})
-                elif source[0] == "zip":
-                    form = {k: str(v).lower() if isinstance(v, bool) else str(v)
-                            for k, v in options.items() if v is not None}
-                    res = requests.post(f"{API_URL}/analyze-zip", timeout=REQUEST_TIMEOUT, data=form,
-                                        files={"file": (repo_zip.name, repo_zip.getvalue(), "application/zip")})
-                else:
-                    res = requests.post(f"{API_URL}/analyze", timeout=REQUEST_TIMEOUT,
-                                        json={**options, ("repo_url" if source[0] == "url" else "repo_path"): source[1]})
-            except requests.RequestException as e:
-                st.error(f"❗ Request failed: {e}")
-                st.stop()
-
-        if res.status_code != 200:
-            detail = res.json().get("detail", res.text) if res.headers.get("content-type", "").startswith(
-                "application/json") else res.text
-            st.error(f"❌ Error {res.status_code}: {detail}")
-        else:
-            data = res.json()
-            if not data.get("success"):
-                st.error(f"❌ {data.get('result')}")
-            else:
-                data["task_type"] = task_type
-                st.session_state.results_cache[task_type] = data
+            source = (kind, file_md5(repo_zip) if repo_zip else value)
+            if st.session_state.last_source and st.session_state.last_source[0] != source:
+                st.session_state.results_cache = {}  # results of another repo would sit next to this one's
+                st.session_state.pop("fix", None)
+            with st.spinner(f"Running {TASKS[task_type][1].lower()}... big repos and local models can take "
+                            f"several minutes"):
+                data = run_analysis(source, value, task_type, user_query.strip(), int(max_files), include_tests,
+                                    repo_zip)
+            if data:
+                data.update(task_type=task_type, _repo_label=value,
+                            _finished=datetime.now().strftime("%d %b %H:%M"))
+                st.session_state.results_cache.pop(task_type, None)
+                st.session_state.results_cache[task_type] = data  # re-inserted: newest last
                 st.session_state.last_result = data
-                st.session_state.last_source = source
-                save_logs(data, task_type, repo_zip.name if source[0] == "zip" else source[1])
+                st.session_state.last_source = (source, int(max_files), include_tests)
+                save_logs(data, task_type, value)
                 st.rerun()
 
+    cache = st.session_state.results_cache
+    if cache:
+        head, clear = st.columns([5, 1])
+        head.markdown(f"## Results for {next(iter(cache.values())).get('_repo_label', 'this repo')}")
+        if clear.button("🧹 Clear results", use_container_width=True):
+            st.session_state.update(results_cache={}, last_result=None, last_source=None)
+            st.session_state.pop("fix", None)
+            st.rerun()
+        order = list(reversed(cache))  # newest result first, so it's the tab that opens
+        tabs = st.tabs([f"{TASKS.get(t, ('📦', t))[0]} {TASKS.get(t, ('', t))[1]}" for t in order])
+        for tab, task in zip(tabs, order, strict=True):
+            with tab:
+                render_result(cache[task], key=task)
+
 elif selected == "Dashboard":
-    st.title("📊 Project Dashboard")
+    st.title("📊 Repository dashboard")
 
     last_result = st.session_state.get("last_result")
     if not isinstance(last_result, dict):
-        st.info("🔍 Run an analysis first to see dashboard data!")
-        st.markdown("### 🚀 Get Started")
-        st.markdown("1. Go to **Analyze Repo** tab")
-        st.markdown("2. Enter a GitHub URL or upload a zip file")
-        st.markdown("3. Select your analysis type")
-        st.markdown("4. Come back here to see detailed insights!")
+        st.info("Run an analysis first: go to **Analyze Repo**, pick a source and a task, and come back here.")
         st.stop()
 
     metadata = last_result.get("metadata", {})
     statistics = last_result.get("statistics") or {}
-    # Big repos stay on the server: the response carries line counts per file instead of the files
-    file_lines = metadata.get("file_lines") or {p: len(c.split("\n")) for p, c in
-                                                (last_result.get("code_files") or {}).items()}
     skipped_files = metadata.get("skipped_large_files", [])
-    repo_info = metadata.get("repo_info", {})
-    files_processed = last_result.get("files_processed", 0)
-    total_functions = statistics.get("total_functions", 0)
-    total_classes = statistics.get("total_classes", 0)
+    st.caption(f"{last_result.get('_repo_label', '')} · last run: {TASKS.get(last_result.get('task_type'), ('', ''))[1]}"
+               f" · {last_result.get('_finished', '')}")
 
-    lang_map = {
-        '.py': 'Python', '.js': 'JavaScript', '.jsx': 'JavaScript', '.ts': 'TypeScript', '.tsx': 'TypeScript',
-        '.java': 'Java', '.cpp': 'C++', '.cc': 'C++', '.c': 'C', '.h': 'C/C++ Header', '.cs': 'C#',
-        '.php': 'PHP', '.rb': 'Ruby', '.go': 'Go', '.rs': 'Rust',
-        '.html': 'HTML', '.css': 'CSS', '.scss': 'SCSS',
-        '.json': 'JSON', '.xml': 'XML', '.yaml': 'YAML', '.yml': 'YAML',
-        '.md': 'Markdown', '.txt': 'Text', '.sh': 'Shell', '.r': 'R', '.m': 'MATLAB'
-    }
-    language_stats = {}
-    total_lines = 0
-    for file_path, lines in file_lines.items():
-        language = lang_map.get(os.path.splitext(file_path)[1].lower(), 'Other')
-        stats = language_stats.setdefault(language, {'files': 0, 'lines': 0})
-        stats['files'] += 1
-        stats['lines'] += lines
-        total_lines += lines
+    # Languages as the parser detected them (file contents), not guessed from extensions
+    languages = statistics.get("languages") or {}
+    lang_df = pd.DataFrame([{"Language": k, "Files": v["files"], "Lines": v["lines"]}
+                            for k, v in languages.items()])
+    if not lang_df.empty:
+        lang_df = lang_df.sort_values("Lines", ascending=False)
 
-    st.markdown("### 📈 Repository Overview")
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Files Processed", f"{files_processed:,}")
-    col2.metric("Languages Detected", len(language_stats))
-    col3.metric("Total Lines", f"{total_lines:,}")
-    col4.metric("Code Entities", f"{total_functions + total_classes:,}")
+    c = st.columns(5)
+    c[0].metric("Files analyzed", f"{last_result.get('files_processed', 0):,}")
+    c[1].metric("Lines", f"{statistics.get('total_lines', 0):,}")
+    c[2].metric("Functions", f"{statistics.get('total_functions', 0):,}", help="Top-level functions")
+    c[3].metric("Classes", f"{statistics.get('total_classes', 0):,}")
+    c[4].metric("Methods", f"{statistics.get('total_methods', 0):,}" if "total_methods" in statistics else "–")
+    c = st.columns(5)
+    c[0].metric("Languages", len(languages))
+    c[1].metric("Skipped files", len(skipped_files))
+    c[2].metric("Parse errors", statistics.get("files_with_errors", 0))
+    files_n = last_result.get("files_processed", 0) or 1
+    c[3].metric("Avg lines per file", f"{statistics.get('total_lines', 0) / files_n:,.0f}")
+    c[4].metric("Last run took", f"{last_result.get('processing_time', 0):.0f}s")
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Functions", f"{total_functions:,}")
-    col2.metric("Classes", f"{total_classes:,}")
-    col3.metric("Skipped Files", len(skipped_files))
-    col4.metric("Processing Time", f"{last_result.get('processing_time', 0):.1f}s")
-
-    st.markdown("---")
-
-    if language_stats:
-        st.markdown("### 🌐 Language Distribution")
-        lang_df = pd.DataFrame([
-            {'Language': lang, 'Files': s['files'], 'Lines': s['lines']} for lang, s in language_stats.items()
-        ]).sort_values('Files', ascending=False)
-
+    if not lang_df.empty:
+        st.markdown("### Languages")
         col1, col2 = st.columns(2)
+        top = lang_df.head(12)
+        col1.altair_chart(alt.Chart(top).mark_bar().encode(
+            x=alt.X("Lines:Q", title="Lines"), y=alt.Y("Language:N", sort="-x", title=None),
+            tooltip=["Language", "Files", "Lines"]).properties(height=320, title="Lines by language"),
+            use_container_width=True)
+        col2.altair_chart(alt.Chart(top).mark_bar(color="#f58518").encode(
+            x=alt.X("Files:Q", title="Files"), y=alt.Y("Language:N", sort="-x", title=None),
+            tooltip=["Language", "Files", "Lines"]).properties(height=320, title="Files by language"),
+            use_container_width=True)
+
+    file_lines = metadata.get("file_lines") or {}
+    if file_lines:
+        st.markdown("### Largest files")
+        biggest = sorted(file_lines.items(), key=lambda kv: -kv[1])[:15]
+        st.dataframe(pd.DataFrame(biggest, columns=["File", "Lines"]), use_container_width=True, hide_index=True)
+
+    col1, col2 = st.columns(2)
+    if skipped_files:
         with col1:
-            st.markdown("**Files by Language**")
-            st.altair_chart(alt.Chart(lang_df.head(10)).mark_bar(color='#1f77b4').encode(
-                x=alt.X('Files:Q', title='Number of Files'),
-                y=alt.Y('Language:N', sort='-x', title='Language'),
-                tooltip=['Language', 'Files', 'Lines']
-            ).properties(height=300), use_container_width=True)
+            st.markdown("### Skipped files")
+            st.dataframe(pd.DataFrame(skipped_files).rename(columns={"path": "File", "size_kb": "KB",
+                                                                     "reason": "Reason"}),
+                         use_container_width=True, hide_index=True)
+    if statistics.get("error_files"):
         with col2:
-            st.markdown("**Lines by Language**")
-            st.altair_chart(alt.Chart(lang_df.head(10)).mark_bar(color='#ff7f0e').encode(
-                x=alt.X('Lines:Q', title='Lines of Code'),
-                y=alt.Y('Language:N', sort='-x', title='Language'),
-                tooltip=['Language', 'Files', 'Lines']
-            ).properties(height=300), use_container_width=True)
+            st.markdown("### Files that failed to parse")
+            st.dataframe(pd.DataFrame({"File": statistics["error_files"]}), use_container_width=True,
+                         hide_index=True)
 
-    st.markdown("### 🔍 Repository Insights")
+    st.markdown("### Export")
     col1, col2 = st.columns(2)
-    task_type = last_result.get("task_type", "unknown")
-    with col1:
-        st.markdown("**Analysis Summary**")
-        st.info(f"📋 Last Analysis: **{task_type.upper()}**")
-        if repo_info:
-            st.markdown("**Repository Info:**")
-            for key, value in repo_info.items():
-                if isinstance(value, (str, int, float)):
-                    st.write(f"• {key.replace('_', ' ').title()}: {value}")
-        if skipped_files:
-            st.markdown("**Large Files Skipped:**")
-            for file in skipped_files[:5]:
-                st.write(f"• {os.path.basename(file['path'])}: {file['size_kb']:,} KB")
-            if len(skipped_files) > 5:
-                st.write(f"• ... and {len(skipped_files) - 5} more")
-
-    with col2:
-        st.markdown("**Quick Stats**")
-        if language_stats:
-            most_used = max(language_stats.items(), key=lambda x: x[1]['files'])
-            st.write(f"🏆 Most used language: **{most_used[0]}** ({most_used[1]['files']} files)")
-            largest = max(language_stats.items(), key=lambda x: x[1]['lines'])
-            st.write(f"📏 Largest codebase: **{largest[0]}** ({largest[1]['lines']:,} lines)")
-        if statistics.get("files_with_errors"):
-            st.write(f"⚠️ Files that failed to parse: **{statistics['files_with_errors']}**")
-        if total_lines > 0:
-            density = (total_functions + total_classes) / total_lines * 1000
-            level = "Low" if density < 5 else "Medium" if density < 15 else "High"
-            st.write(f"🧮 Code entity density: **{level}** ({density:.1f} per 1k lines)")
-
-    st.markdown("---")
-    st.markdown("### 📤 Export Data")
-    col1, col2 = st.columns(2)
-    with col1:
-        if language_stats:
-            st.download_button("📊 Download Language Stats", lang_df.to_csv(index=False),
-                               "language_stats.csv", "text/csv")
-    with col2:
-        summary_json = json.dumps({
-            "analysis_type": task_type,
-            "timestamp": datetime.now().isoformat(),
-            "files_processed": files_processed,
-            "languages_detected": len(language_stats),
-            "total_lines": total_lines,
-            "total_functions": total_functions,
-            "total_classes": total_classes,
-            "language_breakdown": language_stats
-        }, indent=2)
-        st.download_button("📋 Download Full Summary", summary_json, "analysis_summary.json", "application/json")
+    if not lang_df.empty:
+        col1.download_button("📊 Language stats (CSV)", lang_df.to_csv(index=False), "language_stats.csv",
+                             "text/csv", use_container_width=True)
+    col2.download_button("📋 Summary (JSON)", json.dumps({
+        "repo": last_result.get("_repo_label"),
+        "analysis_type": last_result.get("task_type"),
+        "analyzed_at": last_result.get("_finished"),
+        "files_processed": last_result.get("files_processed", 0),
+        "statistics": {k: v for k, v in statistics.items() if k != "error_files"},
+        "skipped_files": skipped_files,
+    }, indent=2), "analysis_summary.json", "application/json", use_container_width=True)
 
 elif selected == "About":
-    st.title("ℹ️ About  AI CodeCompass")
+    st.title("ℹ️ About AI CodeCompass")
     st.markdown("""
-    **AI CodeCompass** is your autonomous programming assistant that can:
+An agentic assistant for understanding and improving codebases, running entirely on local models (Ollama).
 
-    - Ingest any GitHub repo or zipped source code
-    - Summarize the entire project architecture
-    - Answer intelligent questions about the codebase
-    - Generate full module documentation
-    - Suggest refactor and optimization tips
+- **Sources:** any GitHub repo (shallow partial clone), a zip, or a folder on this computer. Big repos stay on
+  disk, not in memory.
+- **Q&A agent:** searches, reads and greps the code with tools, then checks its answer's file, line and symbol
+  references against the code and revises if they're wrong. Follow-up questions keep the conversation.
+- **Auto mode:** a planner turns a request into steps (summary, docs, refactor, Q&A) and combines the results.
+- **Refactor:** ruff, radon, bandit and vulture findings, prioritized by the model; the fix-it agent proposes a
+  checked patch for a finding that you review, apply and download.
+- **Memory:** remembers analyzed repos, conversations, and how findings change between runs.
 
-    Built with ❤️ using local Ollama models, LangChain, LangGraph, FAISS, and Streamlit.
-    """)
+Built with Ollama, LangChain, LangGraph, FAISS, tree-sitter and Streamlit.
+""")

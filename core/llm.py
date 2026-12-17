@@ -12,6 +12,24 @@ def _common(model_name):
     )
 
 
+def model_status() -> dict:
+    """Which models are configured, and whether Ollama has them (None if Ollama can't be reached)."""
+    import requests
+
+    llm = _common(None)["model"]
+    agent = os.getenv("OLLAMA_AGENT_MODEL") or llm
+    try:
+        tags = requests.get(_common(None)["base_url"] + "/api/tags", timeout=2).json().get("models", [])
+        names = {m.get("name") for m in tags} | {m.get("model") for m in tags}
+
+        def have(name):
+            return name in names or f"{name}:latest" in names
+        return {"llm": llm, "agent": agent, "ollama": True, "llm_installed": have(llm),
+                "agent_installed": have(agent)}
+    except (requests.RequestException, ValueError):
+        return {"llm": llm, "agent": agent, "ollama": False, "llm_installed": None, "agent_installed": None}
+
+
 def make_llm(model_name: str | None = None) -> OllamaLLM:
     """Plain text-completion LLM used by the single-prompt agents. Model comes from OLLAMA_MODEL."""
     return OllamaLLM(temperature=0.1, **_common(model_name))

@@ -126,9 +126,8 @@ class MemoryStore:
 
     def load_repo(self, rid: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """A repo by id, or the most recently analyzed one."""
-        cols = "id, label, files, parsed, store"
-        rows = self._exec(f"SELECT {cols} FROM repos WHERE id=?", (rid,)) if rid else \
-            self._exec(f"SELECT {cols} FROM repos ORDER BY updated DESC LIMIT 1")
+        rows = self._exec("SELECT id, label, files, parsed, store FROM repos WHERE id=?", (rid,)) if rid else \
+            self._exec("SELECT id, label, files, parsed, store FROM repos ORDER BY updated DESC LIMIT 1")
         if not rows:
             return None
         rid, label, files, parsed, store = rows[0]

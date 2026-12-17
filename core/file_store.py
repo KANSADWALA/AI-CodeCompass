@@ -21,6 +21,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CACHE_FILES = 64          # recently read files kept in memory
 STREAM_BATCH = 500        # rows per query when streaming
 
+# Fixed statements per column (no SQL built from strings)
+STREAM_SQL = {col: f"SELECT path, {col} FROM files WHERE path > ? ORDER BY path LIMIT ?"  # nosec B608
+              for col in ("content", "parsed")}
 SCHEMA = "CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, content TEXT NOT NULL, parsed TEXT)"
 
 
@@ -148,9 +151,10 @@ class FileStore(Mapping):
         return (content for _, content in self.items())
 
     def _stream(self, column: str) -> Iterator[Tuple[str, Any]]:
+        """Rows in path order from `column` ('content' or 'parsed'), a batch per query."""
         last = ""
         while True:
-            rows = self._db.query(f"SELECT path, {column} FROM files WHERE path > ? ORDER BY path LIMIT ?",
+            rows = self._db.query(STREAM_SQL[column],
                                   (last, STREAM_BATCH))
             if not rows:
                 return

@@ -529,6 +529,7 @@ class ParserAgent:
             "total_lines": sum(r.get("lines", 0) for r in results),
             "total_functions": sum(len(r.get("functions", [])) for r in results),
             "total_classes": sum(len(r.get("classes", [])) for r in results),
+            "total_methods": sum(len(c.get("methods", [])) for r in results for c in r.get("classes", [])),
             "languages": languages,
             "files_with_errors": len(errors),
             "error_files": errors,

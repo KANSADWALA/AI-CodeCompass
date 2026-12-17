@@ -19,6 +19,7 @@ load_dotenv()
 
 from agents.code_fetcher import CodeFetcherAgent  # noqa: E402  (after load_dotenv so env vars apply)
 from core.file_store import FileStore  # noqa: E402
+from core.llm import model_status  # noqa: E402
 from agents.doc_generator import DocumentationGenerator  # noqa: E402
 from agents.fixer_agent import FixerAgent, sha  # noqa: E402
 from agents.parser_agent import ParserAgent  # noqa: E402
@@ -134,6 +135,7 @@ class HealthResponse(BaseModel):
     version: str
     agents_loaded: List[str]
     parsers_available: List[str]
+    models: Dict[str, Any] = {}   # configured models and whether Ollama has them
 
 
 def last_repo_label(code_files: Dict[str, str]) -> Optional[str]:
@@ -249,6 +251,7 @@ def health_check():
         version=VERSION,
         agents_loaded=list(agents.keys()),
         parsers_available=list(agents["parser"].parsers.keys()),
+        models=model_status(),
     )
 
 
