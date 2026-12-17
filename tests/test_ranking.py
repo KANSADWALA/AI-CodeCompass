@@ -30,7 +30,7 @@ def test_top_and_more():
 def test_folder_overview_and_dependencies():
     text = folder_overview(list(PARSED))
     assert "- pkg/ (2 files)" in text and "- (root) (2 files)" in text
-    assert top_dependencies(PARSED)[:2] == ["os", "requests"]
+    assert set(top_dependencies(PARSED)[:2]) == {"os", "requests"}  # 2 files each
 
 
 def test_no_file_limit_by_default():

@@ -108,3 +108,14 @@ def test_pruned_repo_drops_its_conversations(tmp_path):
     for i in range(1, MAX_REPOS + 1):
         m.save_repo({f"{i}.py": str(i)}, {})
     assert m.conversation_repo(cid) is None and m.messages(cid) == []
+
+
+def test_latest_repo_with_frozen_clock(tmp_path, monkeypatch):
+    import core.memory as mem
+    monkeypatch.setattr(mem.time, "time", lambda: 1000.0)   # same tick for every save, like Windows' coarse clock
+    m = store(tmp_path)
+    m.save_repo({"a.py": "x"}, {}, "A")
+    b = m.save_repo({"b.py": "y"}, {}, "B")
+    assert m.load_repo()["repo_id"] == b
+    a = m.save_repo({"a.py": "x"}, {}, None)                # re-saving makes it the latest again
+    assert m.load_repo()["repo_id"] == a

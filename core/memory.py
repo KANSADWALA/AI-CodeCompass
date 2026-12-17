@@ -93,7 +93,9 @@ class MemoryStore:
 
     def save_repo(self, code_files: Dict[str, str], parsed_code: Dict[str, Any], label: Optional[str] = None) -> str:
         rid = repo_id(code_files)
-        self._exec("INSERT INTO repos(id, label, files, parsed, updated) VALUES (?,?,?,?,?) "
+        # MAX(...): Windows' clock ticks every ~15 ms, so keep "updated" strictly increasing or "latest" is a coin flip
+        self._exec("INSERT INTO repos(id, label, files, parsed, updated) "
+                   "VALUES (?,?,?,?, MAX(?, COALESCE((SELECT MAX(updated) FROM repos), 0) + 1e-6)) "
                    "ON CONFLICT(id) DO UPDATE SET label=COALESCE(excluded.label, repos.label), "
                    "parsed=excluded.parsed, updated=excluded.updated",
                    (rid, label, json.dumps(code_files), json.dumps(parsed_code), time.time()))
@@ -193,7 +195,7 @@ class MemoryStore:
         self._exec("INSERT INTO runs(repo_id, task_type, findings, created) VALUES (?,?,?,?)",
                    (rid, task_type, json.dumps(findings) if findings is not None else None, time.time()))
         self._exec("DELETE FROM runs WHERE rowid IN (SELECT rowid FROM runs WHERE repo_id=? "
-                   "ORDER BY created DESC LIMIT -1 OFFSET ?)", (rid, MAX_RUNS_PER_REPO))
+                   "ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)", (rid, MAX_RUNS_PER_REPO))
 
     def findings_trend(self, label: Optional[str], rid: str, findings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Compare with the previous refactor run of the same repo (same label, e.g. URL), before recording this one.
@@ -201,7 +203,7 @@ class MemoryStore:
         Matching is by label because editing the code changes the repo id."""
         rows = self._exec("SELECT r.findings, r.created FROM runs r JOIN repos p ON p.id = r.repo_id "
                           "WHERE r.task_type='refactor' AND r.findings IS NOT NULL AND (p.label=? OR p.id=?) "
-                          "ORDER BY r.created DESC LIMIT 1", (label, rid))
+                          "ORDER BY r.created DESC, r.rowid DESC LIMIT 1", (label, rid))
         if not rows:
             return None
         try:
