@@ -149,3 +149,25 @@ def test_echoed_context_is_dropped():
     r = fixer(echo).propose(repo(), "m.py", line=6, instruction="close the file")
     assert r["ok"], r
     assert r["proposal"]["new_content"].count("class Store:") == 1 and r["proposal"]["new_content"].count("def unused") == 1
+
+
+def test_library_method_calls_are_not_flagged():
+    # .readlines() / .splitlines() appear nowhere in the repo but are real library methods
+    ok = "```python\ndef load(self, path):\n    with open(path) as fh:\n        return fh.readlines()\n```"
+    assert fixer(ok).propose(repo(), "m.py", line=6, instruction="return lines")["ok"]
+    bad = "```python\ndef load(self, path):\n    return self.read_everything(path)\n```"
+    r = fixer(bad, bad).propose(repo(), "m.py", line=6, instruction="x")
+    assert not r["ok"] and "read_everything" in r["error"]
+
+
+def test_already_broken_file_can_still_be_fixed():
+    files = {"b.py": "def ok():\n    return 1\n\n\ndef broken(:\n    pass\n"}
+    r = fixer("```python\ndef ok():\n    return 2\n```").propose(repo(files), "b.py", line=2, instruction="return 2")
+    assert r["ok"] and r["proposal"]["checks"]["syntax"].startswith("not checked")
+
+
+def test_huge_finding_message_is_capped():
+    finding = {"tool": "ruff", "rule": "X" * 500, "file": "m.py", "line": 6, "message": "m" * 100000}
+    f = fixer(FIXED_LOAD)
+    f.propose(repo(), "", finding=finding)
+    assert len(f.llm.prompts[0]) < 5000

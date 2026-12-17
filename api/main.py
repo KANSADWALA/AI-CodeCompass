@@ -143,6 +143,7 @@ def _run_analysis(request: AnalyzeRequest) -> AnalyzeResponse:
             "auto": result.final_answer,
         }[request.task_type] or "No result generated."
         last_repo.update(code_files=result.code_files, parsed_code=result.parsed_code)
+        proposals.clear()  # fixes proposed against the previous repo no longer apply
 
         return AnalyzeResponse(
             success=True,

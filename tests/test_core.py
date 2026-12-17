@@ -250,3 +250,13 @@ def test_fix_errors(client):
     assert client.post("/fix", json={"instruction": "x"}).status_code == 400
     assert client.post("/fix", json={"file": "zz.py", "instruction": "x"}).status_code == 422
     assert client.delete("/fix/nope").status_code == 404
+
+
+def test_new_analysis_drops_old_proposals(client, monkeypatch):
+    from api.main import agents
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    line = next(i for i, x in enumerate(PY_SRC.splitlines(), 1) if x.startswith("def top"))
+    monkeypatch.setattr(agents["fixer"].llm, "invoke", lambda p: "```python\ndef top():\n    return 2\n```")
+    prop = client.post("/fix", json={"file": "m.py", "line": line, "instruction": "return 2"}).json()
+    client.post("/analyze", json={"task_type": "summary", "code_files": {"m.py": PY_SRC}})
+    assert client.post(f"/fix/{prop['id']}/apply").status_code == 404

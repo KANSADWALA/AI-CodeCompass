@@ -25,7 +25,8 @@ MAX_REGION_LINES = 150  # biggest region the model may rewrite
 MAX_CHANGED_LINES = 80  # bigger diffs are rejected as "not a focused fix"
 CONTEXT_LINES = 8       # read-only lines shown around the region
 FENCE = re.compile(r"```[\w+-]*\n(.*?)```", re.DOTALL)
-CALL = re.compile(r"([A-Za-z_]\w*)\s*\(")
+# Bare calls and self./cls. method calls must exist in the repo; obj.method() may come from a library
+CALL = re.compile(r"(?:(?<![\w.])|(?<=\bself\.)|(?<=\bcls\.))([A-Za-z_]\w*)\s*\(")
 
 PROMPT = """You are fixing code in the file {path}. Make the smallest change that does this:
 {task}
@@ -130,7 +131,8 @@ def _describe_task(instruction: str, finding: Optional[Dict[str, Any]]) -> str:
     parts = []
     if finding:
         parts.append(f"Resolve this {finding.get('tool', 'analyzer')} finding "
-                     f"{finding.get('rule', '')} at line {finding.get('line')}: {finding.get('message', '')}")
+                     f"{str(finding.get('rule', ''))[:40]} at line {finding.get('line')}: "
+                     f"{str(finding.get('message', ''))[:500]}")
     if instruction and instruction.strip():
         parts.append(instruction.strip()[:2000])
     return "\n".join(parts)
@@ -198,6 +200,14 @@ def _analyze(path: str, content: str, finding: Optional[Dict[str, Any]]) -> List
     return run_static_analysis({path: content}).get("findings", [])
 
 
+def _parses(code: str) -> bool:
+    try:
+        ast.parse(code)
+        return True
+    except (SyntaxError, ValueError):
+        return False
+
+
 def _key(f: Dict[str, Any]) -> Tuple[str, str, str]:
     return f.get("tool", ""), f.get("rule", ""), f.get("message", "")
 
@@ -218,11 +228,14 @@ def _check(path: str, original: str, new: str, before: List[Dict[str, Any]], fin
     checks: Dict[str, Any] = {"changed_lines": changed, "syntax": "not checked (not Python)"}
     if not path.endswith(".py"):
         return None, checks
-    try:
-        ast.parse(new)
-    except SyntaxError as e:
-        return f"it is not valid Python (line {e.lineno}: {e.msg})", None
-    checks["syntax"] = "ok"
+    if _parses(original):
+        try:
+            ast.parse(new)
+        except SyntaxError as e:
+            return f"it is not valid Python (line {e.lineno}: {e.msg})", None
+        checks["syntax"] = "ok"
+    else:  # the file was already broken; don't demand the fix repair unrelated code
+        checks["syntax"] = "not checked (the original file has syntax errors)"
     after = run_static_analysis({path: new})
     old_keys = [_key(f) for f in before]
     introduced = [f for f in after["findings"] if _key(f) not in old_keys and f["tool"] in ("ruff", "bandit")]
