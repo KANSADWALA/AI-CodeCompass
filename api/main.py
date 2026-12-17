@@ -38,7 +38,6 @@ logger = logging.getLogger(__name__)
 VERSION = "2.1.0"
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "2048"))
 # Reading arbitrary server folders is only safe when the API runs on your own machine
-ALLOW_LOCAL_REPO_PATH = os.getenv("ALLOW_LOCAL_REPO_PATH", "false").lower() == "true"
 
 agents: Dict[str, Any] = {}
 workflow: Optional[CodeCompassWorkflow] = None
@@ -150,7 +149,7 @@ def _run_analysis(request: AnalyzeRequest, files: Optional[FileStore] = None) ->
     try:
         if workflow is None:
             raise HTTPException(status_code=503, detail="Workflow not initialized")
-        if request.repo_path and not request.code_files and not ALLOW_LOCAL_REPO_PATH:
+        if request.repo_path and not request.code_files and os.getenv("ALLOW_LOCAL_REPO_PATH", "false").lower() != "true":
             raise ValueError("repo_path is disabled; set ALLOW_LOCAL_REPO_PATH=true to allow local folders")
 
         code_files, parsed_code = files or request.code_files or {}, request.parsed_code or {}

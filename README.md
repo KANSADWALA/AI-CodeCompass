@@ -99,6 +99,8 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 ollama pull llama3.1
 ```
 
+On a GPU with 4 GB of VRAM, use a 3-4B model instead and set `OLLAMA_MODEL` to it: `qwen3:4b-instruct-2507-q4_K_M` (best tool calling at this size) or `qwen2.5:3b`.
+
 ### Install
 
 ```bash

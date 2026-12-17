@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 API_PORT = os.getenv("API_PORT", "8000")
+# The UI must talk to the port the API was started on
+os.environ.setdefault("API_URL", f"http://127.0.0.1:{API_PORT}")
 # The launcher binds the API to 127.0.0.1 only, so letting it read local folders is safe here (and the
 # fastest way to analyze a big repo). Set ALLOW_LOCAL_REPO_PATH=false in .env to turn it off.
 os.environ.setdefault("ALLOW_LOCAL_REPO_PATH", "true")
