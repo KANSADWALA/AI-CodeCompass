@@ -160,7 +160,7 @@ class CodeCompassWorkflow:
         runners = {"summary": (self._generate_summary_node, "summary"),
                    "docs": (self._generate_docs_node, "documentation"),
                    "refactor": (self._suggest_refactors_node, "refactor_suggestions")}
-        results = []
+        results, sources, tool_steps = [], [], []
         for step in plan["steps"]:
             started = time.time()
             try:
@@ -179,15 +179,18 @@ class CodeCompassWorkflow:
                 update, output, status = {"messages": state.messages + [f"{step['task']} failed: {e}"]}, \
                     f"This step failed: {e}", "error"
             state = state.model_copy(update=update)  # keep the step's sources / findings for the response
+            if step["task"] == "qa":  # several qa steps: keep every step's sources and tool calls
+                sources += [s for s in update.get("qa_sources", []) if s not in sources]
+                tool_steps += update.get("qa_steps", [])
             results.append({**step, "output": output, "status": status, "seconds": round(time.time() - started, 1),
                             **({"verification": update.get("qa_verification", {})} if step["task"] == "qa" else {})})
 
         verifier = AnswerVerifier(self.repo_index(state))
         final = self.agents["planner"].synthesize(request, results, check=lambda t: verifier.verify(t)["errors"])
         ok = sum(r["status"] == "ok" for r in results)
-        return {**state.model_dump(include={"qa_sources", "qa_steps", "qa_verification", "refactor_findings",
-                                            "analyzer_status", "summary", "documentation", "refactor_suggestions",
-                                            "qa_response"}),
+        return {**state.model_dump(include={"qa_verification", "refactor_findings", "analyzer_status", "summary",
+                                            "documentation", "refactor_suggestions", "qa_response"}),
+                "qa_sources": sources, "qa_steps": tool_steps,
                 "plan": plan, "step_results": results, "final_answer": final,
                 "messages": state.messages + [f"Ran {len(results)} planned steps ({ok} succeeded)"]}
 

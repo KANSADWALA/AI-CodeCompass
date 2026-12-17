@@ -20,6 +20,7 @@ TASKS = {
     "qa": "answer one specific question about the code by searching and reading it; needs a 'question'",
 }
 MAX_PLAN_STEPS = 4
+MAX_REQUEST_CHARS = 2000
 KEYWORDS = [  # fallback plan when the LLM gives no usable JSON; checked in order
     ("summary", r"\b(overview|summar|explain (the|this) (repo|project|codebase)|what (does|is) (this|the) "
                 r"(repo|project|codebase)|architecture)"),
@@ -64,7 +65,7 @@ class PlannerAgent:
 
     def plan(self, request: str, file_paths: List[str]) -> Dict[str, Any]:
         """Returns {"steps": [{"task", "question"?}], "source": "llm" | "fallback", "note"?}."""
-        request = (request or "").strip()
+        request = (request or "").strip()[:MAX_REQUEST_CHARS]
         if not request:
             return {"steps": [{"task": "summary"}], "source": "fallback", "note": "empty request"}
         prompt = PLAN_PROMPT.format(
@@ -101,8 +102,9 @@ class PlannerAgent:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Synthesis failed: {e}")
             opening = ""
-        if opening and check and check(opening):
-            logger.warning(f"Dropping synthesized opening with bad references: {check(opening)}")
+        errors = check(opening) if opening and check else []
+        if errors:
+            logger.warning(f"Dropping synthesized opening with bad references: {errors}")
             opening = ""
         return f"{opening}\n\n---\n\n{sections}" if opening else sections
 
@@ -123,7 +125,11 @@ def parse_json(text: str) -> Any:
 
 def validate_plan(data: Any, request: str) -> List[Dict[str, str]]:
     """Keep only known tasks, drop duplicates, give qa a question, cap the length."""
-    raw = data.get("steps", []) if isinstance(data, dict) else data if isinstance(data, list) else []
+    raw = data.get("steps", data) if isinstance(data, dict) else data
+    if isinstance(raw, (str, dict)):  # {"steps": "summary"} or one bare step object
+        raw = [raw]
+    if not isinstance(raw, list):
+        raw = []
     steps, seen = [], set()
     for item in raw:
         if isinstance(item, str):

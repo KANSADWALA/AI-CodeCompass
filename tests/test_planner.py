@@ -89,3 +89,21 @@ def test_synthesize_drops_opening_with_bad_references():
 def test_synthesize_survives_llm_failure_and_single_step():
     assert planner(RuntimeError("x")).synthesize("req", RESULTS).startswith("## Summary")
     assert planner().synthesize("req", RESULTS[:1]) == "S text"   # one step: no LLM call, no header
+
+
+@pytest.mark.parametrize("data", [{"steps": "summary"}, {"task": "summary"}, {"steps": {"task": "summary"}}, "summary"])
+def test_validate_plan_odd_shapes(data):
+    assert validate_plan(data, "r") == [{"task": "summary"}]
+
+
+@pytest.mark.parametrize("data", [None, 5, {"steps": None}, {"steps": [None, []]}])
+def test_validate_plan_junk_is_empty(data):
+    assert validate_plan(data, "r") == []
+
+
+def test_huge_request_is_capped():
+    p = planner('{"steps": [{"task": "qa"}]}')
+    seen = []
+    p.llm.invoke = lambda prompt: seen.append(prompt) or '{"steps": [{"task": "qa"}]}'
+    r = p.plan("x" * 50000, [])
+    assert len(seen[0]) < 5000 and len(r["steps"][0]["question"]) == 1000

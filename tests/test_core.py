@@ -203,3 +203,22 @@ def test_auto_runs_planned_steps(client):
     assert [r["status"] for r in body["metadata"]["step_results"]] == ["ok", "ok", "ok"]
     assert "## Summary" in body["result"] and "## Q&A:" in body["result"] and "top returns 1" in body["result"]
     assert body["steps"][0]["tool"] == "get_symbol"   # qa sources/steps still come back
+
+
+def test_auto_two_questions_and_failing_step(client, monkeypatch):
+    from api.main import agents
+    monkeypatch.setattr(agents["planner"], "plan", lambda req, files: {"source": "llm", "steps": [
+        {"task": "qa", "question": "what does top do?"}, {"task": "docs"}, {"task": "qa", "question": "again?"}]})
+    monkeypatch.setattr(agents["doc_generator"], "generate_documentation",
+                        lambda *a: (_ for _ in ()).throw(RuntimeError("boom")))
+    body = client.post("/analyze", json={"task_type": "auto", "user_query": "x",
+                                         "code_files": {"m.py": PY_SRC}}).json()
+    assert body["success"], body
+    assert [r["status"] for r in body["metadata"]["step_results"]] == ["ok", "error", "ok"]
+    assert "This step failed: boom" in body["result"]
+    assert len(body["steps"]) == 2 and body["sources"] == [{"file_path": "m.py", "start_line": 4, "end_line": 6}]
+
+
+def test_auto_without_request_plans_summary(client):
+    body = client.post("/analyze", json={"task_type": "auto", "code_files": {"m.py": PY_SRC}}).json()
+    assert body["success"] and [s["task"] for s in body["metadata"]["plan"]["steps"]] == ["summary"]
