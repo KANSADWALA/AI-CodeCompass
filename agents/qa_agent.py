@@ -19,6 +19,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
 from core.llm import make_chat_llm, make_llm
+from core.ranking import folder_overview, ranked_files
 from core.repo_tools import RepoIndex, build_tools
 from core.verifier import AnswerVerifier, feedback_message, summarize
 
@@ -53,6 +54,15 @@ FINALIZE_PROMPT = ("You have used your tool budget. Answer the original question
 
 _TOOL_UNSUPPORTED = re.compile(r"does not support tools|tool.{0,20}not supported", re.IGNORECASE)
 _LOCATION = re.compile(r"([\w./-]+\.\w+):(\d+)")
+
+
+def _file_sample(repo: RepoIndex, n: int = 40) -> str:
+    """Small repos: every path. Big ones: folder overview plus the most central files (list_files finds the rest)."""
+    if len(repo.code_files) <= n:
+        return "\n".join(f"- {p}" for p in sorted(repo.code_files))
+    key = ranked_files(repo.parsed_code or {p: {} for p in repo.code_files})[:n // 2]
+    return (f"Folders:\n{folder_overview(repo.code_files)}\n\nMost central files:\n"
+            + "\n".join(f"- {p}" for p in key) + "\n(use list_files to see the rest)")
 
 
 def _safe(on_event):
@@ -190,9 +200,7 @@ class QAAgent:
         graph.add_edge("finalize", "verify")
         graph.add_conditional_edges("verify", after_verify, {"agent": "agent", END: END})
 
-        sample = sorted(repo.code_files)[:40]
-        system = SYSTEM_PROMPT.format(n_files=len(repo.code_files), file_sample="\n".join(f"- {p}" for p in sample)
-                                      + ("\n- ..." if len(repo.code_files) > 40 else ""))
+        system = SYSTEM_PROMPT.format(n_files=len(repo.code_files), file_sample=_file_sample(repo))
         max_rounds = self.max_steps + self.max_revisions * REVISION_STEPS
         final = graph.compile().invoke(
             {"messages": [SystemMessage(system), HumanMessage(question)], "steps": 0, "budget": self.max_steps,

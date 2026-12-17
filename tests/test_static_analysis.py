@@ -140,3 +140,20 @@ def test_refactor_prompt_contains_measured_findings(monkeypatch):
     assert agent.analyze_code(FILES, ParserAgent().parse_files(FILES))["report"] == "plan"
     assert "[high] bandit B602 shell at pkg/bad.py:6" in Capture.prompt
     assert "vulture: skipped (not installed)" in Capture.prompt
+
+
+def test_prompt_puts_project_code_before_docs_and_tests():
+    from agents.refactor_agent import _is_peripheral
+    assert _is_peripheral("docs_src/a/tutorial001.py") and _is_peripheral("tests/test_x.py")
+    assert _is_peripheral("examples/demo.py") and not _is_peripheral("fastapi/routing.py")
+    assert not _is_peripheral("docs.py")   # only folders count
+
+
+def test_huge_file_is_flagged_not_scored(tmp_path, monkeypatch):
+    pytest.importorskip("radon")
+    import core.static_analysis as sa
+    monkeypatch.setattr(sa, "MI_MAX_BYTES", 1000)
+    (tmp_path / "big.py").write_text("x = 1\n" * 400)
+    (tmp_path / "small.py").write_text("y = 2\n")
+    found = sa._maintainability(str(tmp_path))
+    assert [f["rule"] for f in found] == ["MI-size"] and found[0]["file"] == "big.py"

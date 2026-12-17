@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 import sys
 import tempfile
 from pathlib import Path
@@ -29,6 +30,7 @@ VULTURE_IGNORE_DECORATORS = ("@*.get,@*.post,@*.put,@*.patch,@*.delete,@*.route,
                              "@*.exception_handler,@*.on_event,@pytest.fixture,@*.validator,@*.field_validator,"
                              "@*.model_validator,@*.command,@*.task,@property")
 VULTURE_KINDS = ("unused function", "unused method", "unused class", "unused property", "unreachable code")
+MI_MAX_BYTES = 50_000                  # radon MI gets very slow above this; such files are flagged instead
 RUFF_HIGH = {"F821", "F822", "F823", "F811", "F631", "F632", "F701", "F702", "F706", "F704"}
 VULTURE_LINE = re.compile(r"^(.+?):(\d+): (.+?) \((\d+)% confidence")
 
@@ -113,14 +115,32 @@ def _radon(root: str, timeout: int) -> List[Finding]:
                              "file": _norm(path, root), "line": b.get("lineno"),
                              "message": f"{b.get('type', 'block')} {name} has cyclomatic complexity {cc} "
                                         f"(rank {b.get('rank')}); split it into smaller functions"})
-    code, out, _ = _run(["radon", "mi", "-j", "."], root, timeout)
-    if code == 0:
-        for path, info in json.loads(out or "{}").items():
-            mi = info.get("mi") if isinstance(info, dict) else None
-            if mi is not None and mi < 20:
-                findings.append({"tool": "radon", "rule": f"MI-{info.get('rank')}", "severity": "medium",
-                                 "file": _norm(path, root), "line": None,
-                                 "message": f"Low maintainability index {mi:.1f}/100"})
+    findings.extend(_maintainability(root))
+    return findings
+
+
+def _maintainability(root: str) -> List[Finding]:
+    """Radon's maintainability index, in-process and skipping huge files.
+
+    Its Halstead step is superlinear: one 395 KB test file in FastAPI took 326 s alone, while the other 1,242
+    files took 70 s together. A file that big is itself the finding."""
+    from radon.metrics import mi_rank, mi_visit
+    findings = []
+    for path in Path(root).rglob("*.py"):
+        rel = _norm(str(path), root)
+        size = path.stat().st_size
+        if size > MI_MAX_BYTES:
+            findings.append({"tool": "radon", "rule": "MI-size", "severity": "low", "file": rel, "line": None,
+                             "message": f"Very large file ({size // 1024} KB); maintainability not scored. "
+                                        f"Consider splitting it"})
+            continue
+        try:
+            mi = mi_visit(path.read_text(encoding="utf-8", errors="replace"), True)
+        except (SyntaxError, ValueError, RecursionError):
+            continue  # unparsable files are reported by ruff (E9)
+        if mi < 20:
+            findings.append({"tool": "radon", "rule": f"MI-{mi_rank(mi)}", "severity": "medium", "file": rel,
+                             "line": None, "message": f"Low maintainability index {mi:.1f}/100"})
     return findings
 
 
@@ -162,7 +182,9 @@ ANALYZERS = {"ruff": _ruff, "radon": _radon, "bandit": _bandit, "vulture": _vult
 
 def run_static_analysis(code_files: Dict[str, str], timeout: int | None = None) -> Dict[str, Any]:
     """Returns {"tools": {name: {"status", "findings"|"reason"}}, "findings": [...sorted by severity]}."""
-    timeout = timeout or int(os.getenv("ANALYZER_TIMEOUT", "120"))
+    n_py = sum(p.endswith(".py") for p in code_files)
+    # Per-tool timeout grows with the repo: the base covers ~200 Python files, big repos get proportionally more
+    timeout = timeout or int(int(os.getenv("ANALYZER_TIMEOUT", "120")) * max(1.0, n_py / 200))
     report: Dict[str, Any] = {"tools": {}, "findings": []}
     if not any(p.endswith(".py") for p in code_files):
         report["tools"] = {name: {"status": "skipped", "reason": "no Python files"} for name in ANALYZERS}
@@ -171,19 +193,24 @@ def run_static_analysis(code_files: Dict[str, str], timeout: int | None = None) 
     with tempfile.TemporaryDirectory(prefix="codecompass_sa_") as tmp:
         root = str(Path(tmp).resolve())  # tools report resolved paths (no 8.3 short names)
         written = set(write_python_files(code_files, root))
-        for name, fn in ANALYZERS.items():
+
+        def run_one(name):
             if not _installed(name):
-                report["tools"][name] = {"status": "skipped", "reason": f"not installed (pip install {name})"}
-                continue
+                return name, {"status": "skipped", "reason": f"not installed (pip install {name})"}, []
             try:
-                found = [f for f in fn(root, timeout) if f["file"] in written]
-                report["tools"][name] = {"status": "ok", "findings": len(found)}
-                report["findings"].extend(found)
+                found = [f for f in ANALYZERS[name](root, timeout) if f["file"] in written]
+                return name, {"status": "ok", "findings": len(found)}, found
             except subprocess.TimeoutExpired:
-                report["tools"][name] = {"status": "timeout", "reason": f"took longer than {timeout}s"}
+                return name, {"status": "timeout", "reason": f"took longer than {timeout}s"}, []
             except Exception as e:  # malformed output, crash: skip this tool only
                 logger.warning(f"{name} failed: {e}")
-                report["tools"][name] = {"status": "error", "reason": str(e)[:300]}
+                return name, {"status": "error", "reason": str(e)[:300]}, []
+
+        # The tools are separate processes, so running them side by side cuts wall time to the slowest one
+        with ThreadPoolExecutor(max_workers=len(ANALYZERS)) as pool:
+            for name, status, found in pool.map(run_one, list(ANALYZERS)):
+                report["tools"][name] = status
+                report["findings"].extend(found)
 
     report["findings"].sort(key=lambda f: (SEVERITY_ORDER.get(f["severity"], 3), f["file"], f["line"] or 0))
     return report

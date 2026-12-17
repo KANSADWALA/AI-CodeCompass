@@ -2,6 +2,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from core.llm import make_llm
+from core.ranking import folder_overview, more, ranked_files, top, top_dependencies
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,10 @@ class SummaryAgent:
             for fp, reason in skipped_files[:5]:
                 logger.warning(f" - {fp}: {reason}")
 
-        analysis["dependencies"] = list(analysis["dependencies"])
+        analysis["dependencies"] = top_dependencies(parsed_data)  # most-imported first
+        analysis["folders"] = folder_overview(code_files)
+        key, left = top(ranked_files(parsed_data), 20)
+        analysis["key_files"] = "\n".join(f"- {p}" for p in key) + more(left, "files")
         return analysis
 
     def _create_summary_prompt(self, analysis: Dict[str, Any]) -> str:
@@ -100,10 +104,16 @@ class SummaryAgent:
             {self._format_dict(analysis['file_types'])}
 
             **Main Modules:**
-            {', '.join(analysis['main_modules']) if analysis['main_modules'] else 'None identified'}
+            {', '.join(analysis['main_modules'][:15]) if analysis['main_modules'] else 'None identified'}
 
-            **Key Dependencies:**
-            {', '.join(analysis['dependencies'][:10]) if analysis['dependencies'] else 'None identified'}
+            **Folders:**
+{analysis['folders']}
+
+            **Key files (most functions and classes):**
+{analysis['key_files']}
+
+            **Key Dependencies (most imported):**
+            {', '.join(analysis['dependencies'][:15]) if analysis['dependencies'] else 'None identified'}
 
             Please provide:
             1. **Overview**: What this codebase appears to be (application type, purpose)

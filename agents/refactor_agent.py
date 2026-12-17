@@ -2,7 +2,9 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from core.llm import make_llm
-from core.static_analysis import run_static_analysis
+from core.ranking import more, top
+from core.graph_workflow import is_test_path
+from core.static_analysis import SEVERITY_ORDER, run_static_analysis
 
 MAX_PROMPT_FINDINGS = 40
 
@@ -117,7 +119,9 @@ class RefactorAgent:
     def _generate_refactor_suggestions(self, issues: Dict[str, List], code_files: Dict[str, str],
                                        analysis: Dict[str, Any]) -> str:
         """Ask the LLM to prioritise and explain measured findings (it must not invent new ones)."""
-        findings = analysis["findings"]
+        # The project's own code first (most severe first), then tests, docs and examples
+        findings = sorted(analysis["findings"], key=lambda f: (_is_peripheral(f["file"]),
+                                                               SEVERITY_ORDER.get(f["severity"], 3)))
         tool_status = "\n".join(
             f"- {name}: {info['status']}" + (f" ({info['findings']} findings)" if "findings" in info
                                               else f" ({info.get('reason')})")
@@ -172,7 +176,8 @@ Dead-code findings can be false positives (code used dynamically or by framework
             return "None found"
         
         lines = []
-        for issue in issues[:10]:  # Limit to first 10 issues
+        worst, left = top(issues, 10, key=lambda i: i.get("lines") or i.get("parameter_count") or 0)
+        for issue in worst:
             name = issue.get("function") or issue.get("class")
             if name:
                 detail = (f"{issue['lines']} lines" if "lines" in issue
@@ -183,8 +188,7 @@ Dead-code findings can be false positives (code used dynamically or by framework
                 lines.append(f"- Duplicate between {issue['file1']} and {issue['file2']}")
             else:
                 lines.append(f"- {issue}")
-        
-        return "\n".join(lines)
+        return "\n".join(lines) + more(left, "of these")
     
     def _get_languages(self, code_files: Dict[str, str]) -> str:
         """Get list of programming languages in the codebase"""
@@ -195,3 +199,10 @@ Dead-code findings can be false positives (code used dynamically or by framework
                 extensions.add(ext)
         
         return ", ".join(sorted(extensions))
+
+
+def _is_peripheral(path: str) -> bool:
+    """Tests, docs and example code: real findings, but rarely what to fix first."""
+    parts = path.replace("\\", "/").lower().split("/")
+    return is_test_path(path) or any(p.startswith(("doc", "example", "sample", "demo", "tutorial", "bench"))
+                                     for p in parts[:-1])

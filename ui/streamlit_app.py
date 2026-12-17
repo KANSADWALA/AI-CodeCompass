@@ -319,7 +319,8 @@ if selected == "Analyze Repo":
         user_query = st.text_area("Your request or question (for auto and QA)", height=100,
                                   placeholder="e.g. Explain this repo and tell me what to fix first")
         with st.expander("Options"):
-            max_files = st.number_input("Max files", min_value=1, max_value=1000, value=100)
+            max_files = st.number_input("Max files (0 = all)", min_value=0, value=0,
+                                        help="Leave at 0 to analyze every file; set a number for a quick look")
             include_tests = st.checkbox("Include test files", value=True)
         submit = st.form_submit_button("🚀 Run Analysis")
 
@@ -342,7 +343,7 @@ if selected == "Analyze Repo":
         last = st.session_state.last_result
         reuse = isinstance(last, dict) and last.get("code_files") and st.session_state.last_source == source
         options = {"task_type": task_type, "user_query": user_query.strip() if task_type in ("qa", "auto") else None,
-                   "max_files": int(max_files), "include_tests": include_tests}
+                   "max_files": int(max_files) or None, "include_tests": include_tests}
 
         with st.spinner(f"Running {task_type} analysis..."):
             try:

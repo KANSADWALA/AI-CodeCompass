@@ -81,7 +81,7 @@ class AnalyzeRequest(BaseModel):
     repo_path: Optional[str] = Field(None, description="Local path (only if ALLOW_LOCAL_REPO_PATH=true)")
     task_type: TaskType = "summary"
     user_query: Optional[str] = Field(None, max_length=2000, description="Question for the qa task")
-    max_files: int = Field(100, ge=1, le=1000, description="Maximum number of files to process")
+    max_files: Optional[int] = Field(None, ge=1, description="Optional cap on files to process (default: all)")
     include_tests: bool = True
     file_extensions: Optional[List[str]] = None
     # Results of a previous call, sent back to skip fetching and parsing
@@ -245,7 +245,7 @@ def analyze_zip(
     file: UploadFile = File(..., description="Zipped repository"),
     task_type: TaskType = Form("summary"),
     user_query: Optional[str] = Form(None),
-    max_files: int = Form(100, ge=1, le=1000),
+    max_files: Optional[int] = Form(None, ge=1),
     include_tests: bool = Form(True),
 ):
     """Analyze an uploaded zip of a repository"""

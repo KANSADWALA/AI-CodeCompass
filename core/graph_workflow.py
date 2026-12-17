@@ -21,7 +21,7 @@ class CodeCompassState(BaseModel):
     task_type: TaskType = "summary"
 
     # Filters
-    max_files: int = 100
+    max_files: Optional[int] = None  # None = every file; a number caps it (for quick looks at huge repos)
     include_tests: bool = True
     file_extensions: Optional[List[str]] = None
 
@@ -57,14 +57,14 @@ def is_test_path(path: str) -> bool:
 
 
 def filter_files(code_files: Dict[str, str], file_extensions: Optional[List[str]],
-                 include_tests: bool, max_files: int) -> Dict[str, str]:
+                 include_tests: bool, max_files: Optional[int]) -> Dict[str, str]:
     """Apply the extension / test / max_files filters. Idempotent, so safe on already-filtered input."""
     exts = tuple(e.lower() if e.startswith(".") else "." + e.lower() for e in file_extensions or [])
     kept = {
         path: content for path, content in sorted(code_files.items())
         if (not exts or path.lower().endswith(exts)) and (include_tests or not is_test_path(path))
     }
-    return dict(list(kept.items())[:max_files])
+    return dict(list(kept.items())[:max_files]) if max_files else kept
 
 
 class CodeCompassWorkflow:
@@ -107,7 +107,8 @@ class CodeCompassWorkflow:
         if not files:
             raise ValueError("No supported source files found after filtering")
         messages.append(f"Using {len(files)} of {len(raw_files)} files"
-                        + (f" (max_files={state.max_files})" if len(files) == state.max_files < len(raw_files) else ""))
+                        + (f" (max_files={state.max_files})" if state.max_files and len(files) == state.max_files
+                           < len(raw_files) else ""))
         return {"code_files": files, "skipped_large_files": skipped, "messages": messages}
 
     def _parse_code_node(self, state: CodeCompassState) -> dict:

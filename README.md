@@ -167,6 +167,12 @@ Safeguards: tools are read-only and work on the analyzed files only (no disk or 
 
 After any analysis, `POST /question` asks follow-up questions about the same repo.
 
+## 📦 Large repositories
+
+Every file is analyzed by default (`max_files` is optional; in the UI, 0 means all). Prompts stay the same size however big the repo is, so what goes into them is ranked: the most central files (most functions and classes, entry points) first, tests and vendored code last. Big repos also get a folder overview, the most-imported dependencies, and a note of how much was left out. Q&A doesn't depend on any of that, because the agent searches and reads the whole repo with its tools.
+
+Measured on FastAPI (3,011 files) with `qwen2.5:3b`: summary 38 s, Q&A answered correctly, refactor 707 findings in 146 s. The refactor run took 8 minutes before two fixes: the analyzers now run in parallel, and radon's maintainability score skips files over 50 KB, which are flagged as "very large file" instead. A single 395 KB test file had taken 326 s on its own. Analyzer timeouts also grow with the number of Python files. The real limits left are the download/upload size (`MAX_UPLOAD_MB`, 200 MB) and 1 MB per file.
+
 ## 🗺️ Auto mode: planner and supervisor
 
 Pick **auto** and describe what you want, e.g. *"Explain this repo and tell me what to fix first"*. A planner turns the request into steps (`summary`, `docs`, `refactor`, and `qa` with a specific question), up to 4 of them. A supervisor runs them in order, and each Q&A step gets the earlier steps' results as context. The answer is a short combined opening followed by every step's full output.

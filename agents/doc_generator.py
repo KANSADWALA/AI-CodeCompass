@@ -1,7 +1,9 @@
 import logging
 from typing import Any, Dict, List, Optional
 
+from core.graph_workflow import is_test_path
 from core.llm import make_llm
+from core.ranking import folder_overview, more, top, top_dependencies
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ class DocumentationGenerator:
                     "classes": len(data.get("classes", []))
                 }
         
-        structure["dependencies"] = list(structure["dependencies"])
+        structure["dependencies"] = top_dependencies(parsed_data)  # most-imported first, not set order
         return structure
     
     def _generate_readme(self, structure: Dict[str, Any]) -> str:
@@ -87,7 +89,7 @@ class DocumentationGenerator:
         **File Structure:**
         {self._format_file_structure(structure['file_structure'])}
 
-        **Key Dependencies:** {', '.join(structure['dependencies'][:10])}
+        **Key Dependencies:** {', '.join(structure['dependencies'][:15])}
 
         **Classes Found:** {len(structure['classes'])}
         **Functions Found:** {len(structure['functions'])}
@@ -151,32 +153,31 @@ class DocumentationGenerator:
         return "Code Project"
     
     def _format_file_structure(self, file_structure: Dict[str, Any]) -> str:
-        """Format file structure for display"""
-        lines = []
-        for file_path, info in file_structure.items():
-            lang = info.get("language", "unknown")
-            lines_count = info.get("lines", 0)
-            lines.append(f"- {file_path} ({lang}, {lines_count} lines)")
-        return "\n".join(lines[:20])  # Limit to first 20 files
-    
+        """Most central files first; a folder overview when the repo is big."""
+        score = {p: info.get("functions", 0) + 2 * info.get("classes", 0) - (5 if is_test_path(p) else 0)
+                 for p, info in file_structure.items()}
+        shown, left = top(file_structure, 25, key=lambda p: (score[p], -p.count("/")))
+        lines = [f"- {p} ({file_structure[p].get('language', 'unknown')}, {file_structure[p].get('lines', 0)} lines)"
+                 for p in shown]
+        overview = f"Folders:\n{folder_overview(file_structure)}\n\nKey files:\n" if left else ""
+        return overview + "\n".join(lines) + more(left, "files")
+
     def _format_classes_for_docs(self, classes: List[Dict]) -> str:
-        """Format classes for documentation prompt"""
+        """Biggest non-test classes first."""
         if not classes:
             return "None"
-        
+        shown, left = top(classes, 15, key=lambda c: (not is_test_path(c["file"]), len(c.get("methods", []))))
         lines = []
-        for cls in classes[:10]:  # Limit to first 10 classes
-            methods = ", ".join([m["name"] for m in cls.get("methods", [])[:5]])
+        for cls in shown:
+            methods = ", ".join(m["name"] for m in cls.get("methods", [])[:8])
             lines.append(f"- {cls['name']} (in {cls['file']}): methods: {methods}")
-        return "\n".join(lines)
-    
+        return "\n".join(lines) + more(left, "classes")
+
     def _format_functions_for_docs(self, functions: List[Dict]) -> str:
-        """Format functions for documentation prompt"""
+        """Public, non-test functions first, documented ones before undocumented."""
         if not functions:
             return "None"
-        
-        lines = []
-        for func in functions[:15]:  # Limit to first 15 functions
-            args = ", ".join(func.get("args", []))
-            lines.append(f"- {func['name']}({args}) in {func['file']}")
-        return "\n".join(lines)
+        shown, left = top(functions, 20, key=lambda f: (not is_test_path(f["file"]), not f["name"].startswith("_"),
+                                                         bool(f.get("docstring")), len(f.get("args", []))))
+        lines = [f"- {f['name']}({', '.join(f.get('args', []))}) in {f['file']}" for f in shown]
+        return "\n".join(lines) + more(left, "functions")
