@@ -17,6 +17,35 @@ os.environ.setdefault("API_URL", f"http://127.0.0.1:{API_PORT}")
 os.environ.setdefault("ALLOW_LOCAL_REPO_PATH", "true")
 
 
+def start_project_ollama():
+    """Start a private Ollama server for this project if PROJECT_OLLAMA=on and none is listening yet.
+
+    It listens on OLLAMA_BASE_URL's port with settings for a small GPU: 1 request slot (Ollama's default
+    reserves memory for 4) and 8-bit KV cache. The user's normal Ollama and its settings stay untouched.
+    """
+    if os.getenv("PROJECT_OLLAMA", "off").lower() != "on":
+        return None
+    url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11435")
+    try:
+        requests.get(url, timeout=2)
+        return None  # already running
+    except requests.RequestException:
+        pass
+    env = dict(os.environ, OLLAMA_HOST=url.split("://")[-1])
+    for key, value in {"OLLAMA_NUM_PARALLEL": "1", "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "q8_0"}.items():
+        env[key] = os.getenv("PROJECT_" + key, value)
+    print(f"Starting project Ollama on {url}...")
+    proc = subprocess.Popen(["ollama", "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(30):
+        try:
+            requests.get(url, timeout=2)
+            return proc
+        except requests.RequestException:
+            time.sleep(1)
+    print("Project Ollama did not start; is Ollama installed?")
+    return proc
+
+
 def wait_for_backend(url, timeout=60):
     print("⏳ Waiting for FastAPI backend to be ready...")
     for _ in range(timeout):
@@ -39,6 +68,7 @@ def main():
     streamlit_cmd = [sys.executable, "-m", "streamlit", "run", "ui/streamlit_app.py",
                      "--server.maxUploadSize", os.getenv("MAX_UPLOAD_MB", "2048")]
 
+    ollama_proc = start_project_ollama()
     print("🚀 Starting FastAPI backend...")
     fastapi_proc = subprocess.Popen(uvicorn_cmd, cwd=cwd)
     try:
@@ -51,6 +81,8 @@ def main():
     finally:
         fastapi_proc.terminate()
         fastapi_proc.wait()
+        if ollama_proc:
+            ollama_proc.terminate()
         print("✅ Shutdown complete.")
 
 
