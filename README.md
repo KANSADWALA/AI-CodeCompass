@@ -2,26 +2,30 @@
 
 ## 📋 Overview
 
-AI-CodeCompass is an autonomous codebase assistant that analyzes source code to generate summaries, documentation, answer questions, and suggest refactorings. It supports GitHub or zipped local repos, offering smart insights through a Streamlit UI. Powered by LLMs, it features modular agents for each task and uses semantic search with FAISS and Sentence Transformers. The system is fast, extensible, and designed for developer productivity.
+AI-CodeCompass is an agentic codebase assistant that runs entirely on your machine with local models (Ollama). Point it at a GitHub repo, a zip or a folder, and it summarizes the code, answers questions with `path:line` citations, drafts documentation, and finds and fixes issues. Q&A is a tool-using agent that checks its own answers. Refactor is grounded in real static analyzers. A planner runs several tasks from one request, and a fix-it agent proposes patches you approve. Repos of any size are kept on disk, not in memory, and memory carries conversations and run history across sessions.
 
 ## 📦 Features
 
 <ul>
-<li><strong>🔍 Analyze GitHub or local zipped repositories: </strong>Upload a repo or enter a URL and get insights instantly.</li>
-  
-<li><strong>🧠 Smart Summary Generation: </strong>Produces high-level overviews of your codebase including file types, language usage, and structure.</li>
-  
-<li><strong>❓ Question Answering over Code (RAG): </strong>Ask free-form questions like “What does this function do?” or “Where is the main logic?” using semantic search and context-aware LLMs.</li>
+<li><strong>🔍 Any source: </strong>a GitHub URL (public or private), an uploaded zip (up to 2 GB), or a folder on this computer. No limit on the number of files.</li>
 
-<li><strong>📄 Automated Documentation: </strong>Generates README-style documentation and API references from code.</li>
+<li><strong>❓ Q&A agent: </strong>searches, greps and reads the code with tools, answers with <code>path:line</code> citations, then verifies every reference and revises a wrong answer. Follow-up questions keep the conversation, and the agent's steps stream live.</li>
 
-<li><strong>🛠️ Refactoring Suggestions: </strong>Identifies long functions, large classes, missing docstrings, duplicate code, and more.</li>
+<li><strong>🗺️ Auto mode: </strong>describe what you want; a planner picks the steps (summary, docs, refactor, Q&A) and a supervisor runs and combines them.</li>
 
-<li><strong>📁 File Chunking + Embeddings: </strong>Efficiently splits large files and generates semantic embeddings using FAISS + Sentence Transformers.</li>
+<li><strong>🛠️ Refactor: </strong>ruff, radon, bandit and vulture findings, prioritized and explained by the model, shown as a filterable table with CSV export.</li>
 
-<li><strong>🖥️ Streamlit UI: </strong>Clean, interactive interface with dashboards, file insights, and download buttons for logs.</li>
+<li><strong>🩹 Fix-it agent: </strong>proposes a checked patch for a finding; nothing changes until you review the diff and approve it.</li>
 
-<li><strong>🧩 Modular Agents Architecture: </strong>Each task is handled by a dedicated agent (SummaryAgent, QAAgent, ParserAgent, DocGeneratorAgent, RefactorAgent) — easy to extend.</li>
+<li><strong>🧠 Summary and 📄 docs: </strong>project overviews and README/API drafts, built from the most central files of the repo.</li>
+
+<li><strong>💾 Memory and storage control: </strong>remembers repos, conversations and how findings change between runs; the UI asks before keeping a repo's data and has a Storage page to remove anything.</li>
+
+<li><strong>📦 Big repos: </strong>partial git clones, generated and minified files skipped, everything kept on disk. PyTorch's 10,863 files load in about a minute using around 100 MB of RAM.</li>
+
+<li><strong>🖥️ Streamlit UI: </strong>Analyze, Dashboard (languages, largest files, skipped files), Storage and About pages, with backend and model status in the sidebar.</li>
+
+<li><strong>📏 Evals: </strong>a fixed question set to compare models and prompt changes.</li>
 </ul>
 
 ## 🧠 Technology Stack
@@ -52,9 +56,13 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 <ul>
   <li><strong>LangChain: </strong>Framework for chaining LLM calls, agents, and workflows.</li>
   
-  <li><strong>Ollama: </strong>Local LLM backend (default <code>llama3.1</code>, configurable with <code>OLLAMA_MODEL</code>) for generating summaries, answers, documentation, and refactoring suggestions.</li>
+  <li><strong>Ollama: </strong>Local LLM backend (code default <code>llama3.1</code>; see <a href="#choosing-a-model">Choosing a model</a> for small GPUs) for summaries, answers, documentation and refactoring.</li>
   
-  <li><strong>LangGraph: </strong>Used to orchestrate workflows between multiple agents with conditional logic.</li>
+  <li><strong>LangGraph: </strong>The workflow graph and the tool-calling Q&A agent loop (plan, act, verify, revise).</li>
+
+  <li><strong>Static analyzers: </strong>ruff, radon, bandit and vulture ground the Refactor agent in measured findings.</li>
+
+  <li><strong>SQLite (stdlib): </strong>long-term memory and the on-disk file stores.</li>
 </ul>
 
 
@@ -83,9 +91,11 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 ### 🔄 Code Fetching & Processing
 
 <ul>
-  <li><strong>GitHub zipball API: </strong>Downloads a whole public or private repository in one request.</li>
-  
-  <li><strong>Zipfile: </strong>Reads source files straight out of uploaded or downloaded zips, from disk.</li>
+  <li><strong>git partial clone: </strong>shallow clone that never downloads big blobs; the GitHub zipball is the fallback when git isn't installed.</li>
+
+  <li><strong>Zipfile: </strong>reads source files straight out of uploaded or downloaded zips, from disk.</li>
+
+  <li><strong>FileStore: </strong>one SQLite file per repo, read on demand, so a repo can be bigger than RAM.</li>
 </ul>
 
 ## 🚀 Getting Started
@@ -93,13 +103,15 @@ AI-CodeCompass is an autonomous codebase assistant that analyzes source code to 
 ### Prerequisites
 
 - Python 3.10 or newer
-- [Ollama](https://ollama.com) running locally, with a model pulled:
+- [git](https://git-scm.com) (for fast GitHub fetching; without it the GitHub zip is used)
+- [Ollama](https://ollama.com), with models pulled. For a 4 GB GPU (what `.env.example` recommends):
 
 ```bash
-ollama pull llama3.1
+ollama pull qwen2.5:3b
+ollama pull qwen3:4b-instruct-2507-q4_K_M
 ```
 
-On a GPU with 4 GB of VRAM, use a 3-4B model instead and set `OLLAMA_MODEL` to it: `qwen3:4b-instruct-2507-q4_K_M` (best tool calling at this size) or `qwen2.5:3b`.
+With 8 GB of VRAM or more, `ollama pull llama3.1` (the code default) or a 7-8B coder model works better. See [Choosing a model](#choosing-a-model).
 
 ### Install
 
@@ -109,7 +121,7 @@ cd AI-CodeCompass
 # Use any Python environment you like, e.g. an existing conda env (`conda activate <env>`)
 # or a new one: python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env    # optional: set GITHUB_TOKEN, OLLAMA_MODEL, ...
+cp .env.example .env    # then set the models (and GITHUB_TOKEN for private repos)
 ```
 
 For a GPU, install the matching PyTorch build from [pytorch.org](https://pytorch.org/get-started/locally/) before the requirements.
@@ -120,7 +132,13 @@ For a GPU, install the matching PyTorch build from [pytorch.org](https://pytorch
 python launcher.py
 ```
 
-This starts the API on http://127.0.0.1:8000 (interactive docs at `/docs`) and opens the Streamlit UI. You can also run them separately:
+`launcher.py`:
+- starts the API on http://127.0.0.1:8000 (`API_PORT`; interactive docs at `/docs`) and points the UI at it;
+- allows the **Local folder** source (safe, because the API only listens on 127.0.0.1);
+- raises Streamlit's upload limit to `MAX_UPLOAD_MB`;
+- with `PROJECT_OLLAMA=on`, starts a private Ollama tuned for small GPUs and stops it on exit (see [Choosing a model](#choosing-a-model)).
+
+You can also run them separately:
 
 ```bash
 uvicorn api.main:app --port 8000
@@ -129,6 +147,13 @@ streamlit run ui/streamlit_app.py
 
 The first Q&A run downloads the embedding model (about 90 MB).
 
+### Using the UI
+
+- **Analyze Repo:** pick a source (GitHub URL, zip or local folder) and a task. Results open in tabs, newest first. Refactor results have a findings table and a fix panel; Q&A answers have a follow-up box with live agent steps. When you're done, the "Done with this repo?" box removes what was stored for it.
+- **Dashboard:** files, lines, functions, classes and methods, languages as the parser detected them, largest files, skipped files with the reason, and parse errors. Exports to CSV and JSON.
+- **Storage:** everything CodeCompass keeps on disk, with sizes, and buttons to remove single repos, the run summaries, or everything.
+- **Sidebar:** whether the backend and Ollama are reachable, the models in use, and a warning if a model isn't pulled.
+
 ### Configuration
 
 All settings live in `.env` (see [.env.example](.env.example)):
@@ -136,8 +161,9 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | Variable | Default | Purpose |
 |---|---|---|
 | `GITHUB_TOKEN` | empty | Needed only for private repos |
-| `OLLAMA_MODEL` | `llama3.1` | Model used by every agent |
+| `OLLAMA_MODEL` | `llama3.1` | Model for summary, docs, refactor and the planner |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
+| `PROJECT_OLLAMA` | `off` | `on`: `launcher.py` starts a private Ollama on `OLLAMA_BASE_URL`'s port (1 request slot, 8-bit KV cache) |
 | `OLLAMA_NUM_PREDICT` | `2048` | Max tokens per LLM answer |
 | `OLLAMA_AGENT_MODEL` | `OLLAMA_MODEL` | Model for the Q&A agent (must support tool calling) |
 | `OLLAMA_NUM_CTX` | `8192` | Context window for the Q&A agent |
@@ -147,7 +173,8 @@ All settings live in `.env` (see [.env.example](.env.example)):
 | `CODECOMPASS_DB` | `data/codecompass.db` | Where memory is stored |
 | `ANALYZER_TIMEOUT` | `120` | Per-tool timeout for the Refactor analyzers, in seconds |
 | `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embeddings for Q&A |
-| `API_URL` | `http://127.0.0.1:8000` | Where the UI finds the API |
+| `API_PORT` | `8000` | Port `launcher.py` starts the API on |
+| `API_URL` | `http://127.0.0.1:<API_PORT>` | Where the UI finds the API (set only if the API runs elsewhere) |
 | `MAX_UPLOAD_MB` | `2048` | Max zip upload (and GitHub zip fallback) size |
 | `MAX_FILE_KB` | `5120` | Largest single source file kept |
 | `CODECOMPASS_STORE_DIR` | `data/repos` | Where analyzed repos are kept on disk (one SQLite file each) |
@@ -166,11 +193,26 @@ Q&A is a tool-calling agent built with LangGraph, not a single prompt. It explor
 | `get_symbol` | Jump to a function / class / method: location, args, docstring, source |
 | `list_files` / `read_file` | Browse and read code with line numbers |
 
-Safeguards: tools are read-only and work on the analyzed files only (no disk or network access), outputs are size-capped, older tool results are shortened to fit small context windows, repeated calls are flagged, bad calls come back as errors the model can correct, and a step budget (`AGENT_MAX_STEPS`) forces a final answer. The response lists the agent's steps and the files it looked at. Models without tool support (e.g. llama2) automatically fall back to one-shot retrieval. Small models (3B) work but explore less carefully; `qwen2.5-coder:7b` or `llama3.1:8b` give better answers.
+Safeguards: tools are read-only and work on the analyzed files only (no disk or network access), outputs are size-capped, older tool results are shortened to fit small context windows, repeated calls are flagged, bad calls come back as errors the model can correct, and a step budget (`AGENT_MAX_STEPS`) forces a final answer. The response lists the agent's steps and the files it looked at. Models without tool support (e.g. llama2) automatically fall back to one-shot retrieval. Small models explore less carefully: on this repo's evals `qwen3:4b-instruct-2507` passed 6/10 and `qwen2.5:3b` 3/10. With more VRAM, `qwen2.5-coder:7b` or `llama3.1:8b` give better answers.
 
 **Self-check.** Before an answer is returned, a deterministic verifier (no LLM, so it can't hallucinate) checks every reference in it against the repository: cited `path:line` locations must exist and be inside the file, mentioned files must exist, and backticked function / class names must appear in the code. If something doesn't match, the agent gets the list of problems (with "did you mean" suggestions) and revises its answer using the tools, up to `AGENT_MAX_REVISIONS` times. If a revision is worse, the better attempt is kept. The response carries `verification.status` (`passed`, `revised` or `failed`) plus the problems found, and the UI shows a warning when an answer could not be verified. Softer signals, like citing lines the agent never looked at or a code block that doesn't match the repo, are reported as notes.
 
 After any analysis, `POST /question` asks follow-up questions about the same repo.
+
+## Choosing a model
+
+Any Ollama model works for summary, docs and refactor. Q&A and auto mode need a model with tool calling (Qwen 2.5/3, Llama 3.1+, Mistral Nemo...). `OLLAMA_AGENT_MODEL` lets Q&A use a different model from the rest.
+
+Measured on an RTX 3050 laptop GPU (4 GB VRAM) with this repo's 10 eval questions:
+
+| Model | Q&A evals passed | Time per question | Speed | Fits in 4 GB |
+|---|---|---|---|---|
+| `qwen3:4b-instruct-2507-q4_K_M` | 6/10 | 62 s | 10 tokens/s | almost (3.6 GB, about 1/3 on the CPU) |
+| `qwen2.5:3b` | 3/10 | 12 s | 63 tokens/s | yes (2.2 GB) |
+
+So `.env.example` uses Qwen3 for Q&A, where accuracy matters most, and qwen2.5 for the long texts (summaries, docs, refactor reports), which would take minutes with Qwen3. Use the `-instruct-2507` build of Qwen3: the default `qwen3` tags write their "thinking" into the output.
+
+**Why Ollama's settings matter on a small GPU.** Ollama reserves memory for 4 parallel requests by default, and each request needs its own memory for the text the model is reading (the KV cache). Qwen3 4B needs four times as much of it per token as qwen2.5:3b, so with the default settings it needs 7.9 GB and runs mostly on the CPU. CodeCompass sends one request at a time, so set `PROJECT_OLLAMA=on`: `launcher.py` then starts its own Ollama on `OLLAMA_BASE_URL`'s port (`http://127.0.0.1:11435` in `.env.example`) with `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`, and stops it on exit. Your normal Ollama and its settings are not changed. Override a value with `PROJECT_OLLAMA_NUM_PARALLEL` and so on.
 
 ## 📦 Large repositories
 
@@ -184,7 +226,7 @@ Measured on FastAPI (3,011 files) with `qwen2.5:3b`: summary 38 s, Q&A answered 
 - **Zip uploads** are read from disk, not memory, up to `MAX_UPLOAD_MB` (2 GB). The launcher raises Streamlit's own 200 MB upload limit to match.
 - **Big files:** lock files, minified bundles and generated code (`@generated`, "Code generated by ... DO NOT EDIT") are skipped whatever their size and listed with the reason. That covers almost every big file in real repos. Hand-written source is kept up to `MAX_FILE_KB` (5 MB).
 - **No in-memory copy of the repo.** Fetched files go straight into one SQLite file per repo in `data/repos/`, and are read on demand: `FileStore` is a read-only path → content mapping, so the agents didn't change. Parse results are stored next to the files. API responses carry a `repo_id` instead of the files: send it back to re-run, and fixes edit one row on disk. The search index keeps vectors and line ranges, not a second copy of the chunk text. PyTorch went from 301 MB of RAM after fetching to 75 MB, and from 525 MB to about 96 MB after parsing. A summary response went from carrying the whole 173 MB repo to 0.5 MB. Repo size is now bounded by disk space. What still grows with the repo is the search index (about 1.5 KB of vectors per chunk) and the time each step takes.
-- Stores are deleted when their repo is pruned from memory (20 repos kept) or re-fetched. Unreferenced ones are swept at startup.
+- Stores are deleted when their repo is pruned from memory (20 repos kept), re-fetched, or removed from the UI. Unreferenced ones are swept at startup.
 
 ## 🗺️ Auto mode: planner and supervisor
 
@@ -206,7 +248,7 @@ python evals/run_evals.py --model qwen2.5:3b          # or --limit 3, --repo <fo
 
 Each case reports pass/fail, missing facts, whether an expected file was read or cited, the self-check status, tool calls and time. The summary (pass rate, file-hit rate, fact recall, average time) and every answer are saved to `evals/results/` (gitignored), so you can compare models or prompt changes. The unit tests check the case file still points at real files, so the evals don't silently rot when code moves.
 
-Run more than once before trusting a difference: with `qwen2.5:3b` the same code scored 6/10 and then 5/10 on back-to-back runs. The evals also settled a design question. A nudge that sent back answers ending in "Let's check X..." looked helpful, but it scored 4/10 and 3/10 against 6/10 and 5/10 without it, so it was dropped.
+Run more than once before trusting a difference: with `qwen2.5:3b` the same code scored 6/10 and then 5/10 on back-to-back runs (and 3/10 later, after the repo grew and the questions got harder to find). See [Choosing a model](#choosing-a-model) for a model comparison. The evals also settled a design question. A nudge that sent back answers ending in "Let's check X..." looked helpful, but it scored 4/10 and 3/10 against 6/10 and 5/10 without it, so it was dropped.
 
 ## 🧠 Memory across sessions
 
@@ -247,13 +289,16 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/health` | Status and loaded agents |
-| POST | `/analyze` | Analyze a GitHub URL, or files returned by an earlier call (`code_files`, `parsed_code`) |
+| GET | `/health` | Status, loaded agents, configured models and whether Ollama has them |
+| POST | `/analyze` | Analyze a GitHub URL (`repo_url`), a local folder (`repo_path`, if allowed), a remembered repo (`repo_id`) or inline `code_files` |
 | POST | `/analyze-zip` | Analyze an uploaded zip (multipart form: `file`, `task_type`, `user_query`, ...) |
 | POST | `/question` | Ask a follow-up question about the repo indexed by the last `qa` run |
 | POST | `/question/stream` | Same as `/question`, streaming the agent's steps as NDJSON (`thinking`, `tool_call`, `tool_result`, `check`, then `answer` or `error`) |
 | GET | `/repos` | Remembered repos, newest first |
 | GET | `/conversations/{id}` | A Q&A conversation's history |
+| GET | `/storage` | Everything stored on disk: remembered repos with sizes, leftover copies, the memory database |
+| DELETE | `/repos/{repo_id}` | Delete a repo's stored copy, conversations and run history |
+| DELETE | `/storage` | Delete every stored repo, conversation and run |
 | POST | `/fix` | Propose a patch for a finding or instruction (nothing is changed yet) |
 | POST | `/fix/{id}/apply` | Apply an approved proposal to the analyzed copy; returns the patch |
 | DELETE | `/fix/{id}` | Reject a proposal |
@@ -268,9 +313,25 @@ Findings come back as structured data (`severity`, `tool`, `rule`, `file`, `line
 python -m pytest
 ```
 
-The tests replace the LLM with a fake, so they don't need Ollama running.
+The tests replace the LLM with a fake, so they don't need Ollama running. They cover the agents, the API, memory and storage, fetching, ranking and the analyzers, and the UI pages through Streamlit's `AppTest`. They ignore your `.env`, so local settings can't change them.
+
+## 🗂️ Project structure
+
+```
+launcher.py          starts the API, the UI and (optionally) a private Ollama
+api/main.py          FastAPI endpoints
+ui/streamlit_app.py  Streamlit UI
+agents/              fetcher, parser, summary, docs, refactor, Q&A, planner, fixer
+core/                LangGraph workflow, LLM setup, memory, file stores, ranking, repo tools,
+                     static analysis, answer verifier, vector store
+evals/               Q&A eval cases and runner
+tests/               pytest suite
+data/                memory database and repo copies (gitignored; see the Storage page)
+logs/                run summaries written by the UI (removable from the Storage page)
+```
 
 ## ⚠️ Notes
 
 - The API is meant to run on your own machine. It binds to `127.0.0.1` and has no authentication, so don't expose it publicly as is.
 - One repository is indexed for Q&A at a time; analyzing another repo replaces the index.
+- Everything (code, answers, memory) stays on this machine. Only GitHub fetching and the one-time embedding model download use the network.
